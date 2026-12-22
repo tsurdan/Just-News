@@ -51,8 +51,8 @@ Just News is designed with privacy in mind:
 - No ads
 - No personal data collection
 - Article content is sent only to selected LLM API for headline rewriting
-- Your API key and premium status are stored **only in your browser's local storage**
-- Usage counters for free tier limits are tracked locally only
+- Your API key, premium status and settings are saved in **your browser's sync storage**, so they are shared between your own devices when browser sync is on. We never receive them
+- Usage counters for free tier limits and cached headlines are kept on your device only
 
 For more details check the `privacy policy.md` file
 

@@ -1,13 +1,119 @@
 // limit for non-premium users
 const DAILY_LIMIT = 30;
 
-chrome.action.onClicked.addListener((tab) => {
+chrome.action.onClicked.addListener(async (tab) => {
   // Show loading badge
   chrome.action.setBadgeText({ tabId: tab.id, text: '...' });
   chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#4285F4' });
-  chrome.tabs.sendMessage(tab.id, { action: 'summarizeHeadlines' });
+  try {
+    await chrome.tabs.sendMessage(tab.id, { action: 'summarizeHeadlines' });
+  } catch (error) {
+    // No content script on this page (unsupported site), so nothing else will clear the badge
+    chrome.action.setBadgeText({ tabId: tab.id, text: '' }).catch(() => {});
+  }
 });
 const dl = 5 * 6;
+
+// Gemini's free tier allows 15 requests per minute; stay a bit below it
+const GEMINI_REQUESTS_PER_MINUTE = 12;
+const DEFAULT_RATE_LIMIT_SECONDS = 20;
+
+// Storage updates run one at a time, otherwise parallel calls read the same value and overwrite each other
+let storageQueue = Promise.resolve();
+
+function runExclusive(task) {
+  const result = storageQueue.then(task);
+  storageQueue = result.catch(() => {});
+  return result;
+}
+
+// Shared by all tabs, since they all use the same quota. Kept in storage because the service worker can be
+// shut down between requests. Returns how long to wait before asking again, or 0 if the request may be sent now.
+function reserveGeminiRequest() {
+  return runExclusive(async () => {
+    const { geminiRequests = [], geminiBlockedUntil = 0 } = await chrome.storage.local.get(['geminiRequests', 'geminiBlockedUntil']);
+    const now = Date.now();
+    if (geminiBlockedUntil > now) {
+      return { waitMs: geminiBlockedUntil - now };
+    }
+
+    const recent = geminiRequests.filter(time => time > now - 60000 && time <= now);
+    if (recent.length >= GEMINI_REQUESTS_PER_MINUTE) {
+      return { waitMs: recent[recent.length - GEMINI_REQUESTS_PER_MINUTE] + 60000 - now + 100 };
+    }
+
+    await chrome.storage.local.set({ geminiRequests: [...recent, now] });
+    return { waitMs: 0 };
+  });
+}
+
+function blockGeminiRequests(seconds) {
+  return runExclusive(() => chrome.storage.local.set({ geminiBlockedUntil: Date.now() + seconds * 1000 }));
+}
+
+// Gemini reports the wait time and which quota was hit in the error body, other providers use the retry-after header
+function parseRateLimit(response, data) {
+  const details = Array.isArray(data?.error?.details) ? data.error.details : [];
+  const retryDelay = details.find(detail => detail.retryDelay)?.retryDelay
+    || response.headers.get('retry-after')
+    || String(data?.error?.message || '').match(/retry in ([\d.]+)s/i)?.[1];
+  const quotaIds = details.flatMap(detail => detail.violations || []).map(violation => violation.quotaId || '');
+  return {
+    isDaily: quotaIds.some(id => /PerDay/i.test(id)),
+    retrySeconds: Math.ceil(parseFloat(retryDelay)) || null
+  };
+}
+
+// Reads a streamed Gemini answer, calling onText with everything written so far each time an item may be complete.
+// Returns the same shape as a regular Gemini response.
+async function readGeminiStream(response, onText) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let text = '';
+
+  const readLine = (line) => {
+    if (!line.startsWith('data:')) return;
+    const chunk = JSON.parse(line.slice(5));
+    if (chunk.error) {
+      throw new Error(chunk.error.message || 'Error fetching summary');
+    }
+    const parts = chunk.candidates?.[0]?.content?.parts || [];
+    const added = parts.filter(part => !part.thought).map(part => part.text || '').join('');
+    text += added;
+    if (added.includes('}')) onText(text);
+  };
+
+  try {
+    let done = false;
+    while (!done) {
+      const result = await reader.read();
+      done = result.done;
+      buffer += done ? decoder.decode() : decoder.decode(result.value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = done ? '' : lines.pop();
+      lines.forEach(readLine);
+    }
+  } catch (error) {
+    // If the connection breaks in the middle, what already arrived is still usable
+    if (!text) throw error;
+  }
+  return { candidates: [{ content: { parts: [{ text }] } }] };
+}
+
+function updateDailyUsage(update) {
+  return runExclusive(async () => {
+    const { dailyUsage = {} } = await chrome.storage.local.get('dailyUsage');
+    const today = new Date().toDateString();
+    const count = dailyUsage[today] || 0;
+    const { newCount, response } = update(count, today);
+    if (newCount !== count) {
+      // Writing only today's entry also drops old dates
+      await chrome.storage.local.set({ dailyUsage: { [today]: newCount } });
+    }
+    return response;
+  });
+}
 
 // Listen for messages from the content script
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -101,6 +207,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         "anthropic-version": "2023-06-01"
       };
     } else if (apiProvider === "gemini") {
+      // Enforces the {new_headline, article_summary} shape at the API level instead of relying on prompt wording alone.
+      // Field descriptions matter here: without them the model can emit a raw " for text like שב"כ,
+      // which the JSON grammar reads as end-of-string and silently truncates the value.
+      const headlineSchema = {
+        type: "OBJECT",
+        properties: {
+          new_headline: { type: "STRING", description: "The rewritten headline. Escape any literal quotation marks in the text as \\\" so they don't end the string early." },
+          article_summary: { type: "STRING", description: "The article summary. Escape any literal quotation marks in the text as \\\" so they don't end the string early." }
+        },
+        required: ["new_headline", "article_summary"]
+      };
+      const batchSchema = {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            id: { type: "INTEGER", description: "The id of the article this result belongs to." },
+            ...headlineSchema.properties
+          },
+          required: ["id", ...headlineSchema.required]
+        }
+      };
+      const batchSize = request.batchSize || 1;
       body = JSON.stringify({
         contents: [
           { role: "user", parts: [{ text: prompt }] }
@@ -109,19 +238,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         generationConfig: {
           temperature: 0.0,
           topP: 0.4,
-          maxOutputTokens: 500,
-          // Enforces the {new_headline, article_summary} shape at the API level instead of relying on prompt wording alone.
-          // Field descriptions matter here: without them the model can emit a raw " for text like שב"כ,
-          // which the JSON grammar reads as end-of-string and silently truncates the value.
+          maxOutputTokens: 500 * batchSize,
           responseMimeType: "application/json",
-          responseSchema: {
-            type: "OBJECT",
-            properties: {
-              new_headline: { type: "STRING", description: "The rewritten headline. Escape any literal quotation marks in the text as \\\" so they don't end the string early." },
-              article_summary: { type: "STRING", description: "The article summary. Escape any literal quotation marks in the text as \\\" so they don't end the string early." }
-            },
-            required: ["new_headline", "article_summary"]
-          }
+          responseSchema: batchSize > 1 ? batchSchema : headlineSchema
         }
       });
       headers = {
@@ -157,17 +276,41 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       };
     }
 
+    const useStream = apiProvider === "gemini" && !!request.streamId;
+    if (useStream) {
+      baseURL = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
+    }
+    const sendPartialText = (text) => {
+      // The page may be gone by now. The complete text is also sent at the end, so a lost part is fine
+      chrome.tabs.sendMessage(sender.tab.id, { action: 'AIpartial', streamId: request.streamId, text }).catch(() => {});
+    };
+
     fetch(baseURL, {
       method: "POST",
       headers: headers,
       body: body,
     })
-      .then(response => response.json().catch(() => ({})).then(data => ({ response, data })))
-      .then(({ response, data }) => {
+      .then(async (response) => {
+        const data = useStream && response.ok
+          ? await readGeminiStream(response, sendPartialText)
+          : await response.json().catch(() => ({}));
+        return { response, data };
+      })
+      .then(async ({ response, data }) => {
         if (!response.ok) {
           const errMsg = (data && data.error && (data.error.message || data.error)) || '';
           if (response.status === 429) {
-            throw new Error(`Rate limit. Try again in ${(response.headers.get('retry-after') || 'a few') + ' seconds'}`);
+            const { isDaily, retrySeconds } = parseRateLimit(response, data);
+            if (isDaily) {
+              throw new Error('Rate limit. Daily quota reached');
+            }
+            const error = new Error(`Rate limit. Try again in ${retrySeconds || 'a few'} seconds`);
+            if (apiProvider === "gemini") {
+              // Hold back all tabs until Google accepts requests again
+              await blockGeminiRequests(retrySeconds || DEFAULT_RATE_LIMIT_SECONDS);
+              error.retryable = true;
+            }
+            throw error;
           }
           // Groq/OpenAI/Claude use 401 for a bad key; Gemini uses 400/403 with an "API key" message instead
           const isInvalidKey = response.status === 401
@@ -192,7 +335,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({ summary: summary });
       })
       .catch(error => {
-        sendResponse({ error: error.message });
+        sendResponse({ error: error.message, retryable: !!error.retryable });
       });
     return true; // Will respond asynchronously
   } else if (request.action === 'checkPremium') {
@@ -206,47 +349,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     chrome.action.setBadgeText({ tabId: sender.tab.id, text: '' });
     sendResponse({ status: 'badge cleared' });
     return;
-  } else if (request.action === 'checkDailyLimit') {
-    const today = new Date().toDateString();
-    chrome.storage.local.get(['dailyUsage'], (result) => {
-      try {
-        const dailyUsage = result.dailyUsage || {};
-
-        // Clean up old dates
-        Object.keys(dailyUsage).forEach(date => {
-          if (date !== today) delete dailyUsage[date];
-        });
-
-        const todayCount = dailyUsage[today] || 0;
-        sendResponse({
-          canProceed: todayCount < dl,
-          count: todayCount,
-          reason: todayCount >= dl ? 'dailyLimit' : null
-        });
-      } catch (error) {
-        sendResponse({ error: error.message });
-      }
-    });
+  } else if (request.action === 'reserveGeminiRequest') {
+    reserveGeminiRequest().then(sendResponse, error => sendResponse({ error: error.message }));
     return true;
-  }
-
-  if (request.action === 'incrementDailyCount') {
-    const today = new Date().toDateString();
-    chrome.storage.local.get(['dailyUsage'], (result) => {
-      try {
-        const dailyUsage = result.dailyUsage || {};
-        dailyUsage[today] = (dailyUsage[today] || 0) + 1;
-
-        chrome.storage.local.set({ dailyUsage }, () => {
-          sendResponse({
-            limitReached: dailyUsage[today] >= dl,
-            count: dailyUsage[today]
-          });
-        });
-      } catch (error) {
-        sendResponse({ error: error.message });
-      }
-    });
+  } else if (request.action === 'reserveDailySlots') {
+    updateDailyUsage((count, today) => {
+      const granted = Math.min(request.count, Math.max(0, dl - count));
+      return { newCount: count + granted, response: { granted, day: today } };
+    }).then(sendResponse, error => sendResponse({ error: error.message }));
+    return true;
+  } else if (request.action === 'releaseDailySlots') {
+    // Slots reserved before midnight must not be refunded to the new day
+    updateDailyUsage((count, today) => ({
+      newCount: request.day === today ? Math.max(0, count - request.count) : count,
+      response: { released: true }
+    })).then(sendResponse, error => sendResponse({ error: error.message }));
     return true;
   }
 });

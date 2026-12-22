@@ -333,6 +333,10 @@
       apiKey.value = apiKey.dataset.real;
     }
   });
+  // Track every edit, so clearing the field or typing a short value also replaces the stored key
+  apiKey.addEventListener('input', () => {
+    apiKey.dataset.real = apiKey.value;
+  });
   // When user blurs the key input, mask it again
   apiKey.addEventListener('blur', () => {
     if (apiKey.value && apiKey.value.length > 6) {

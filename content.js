@@ -5,15 +5,23 @@ const MAX_CACHE_ENTRIES = 500; // Limit cache size to prevent storage bloat
 const CACHE_VERSION = 'v1'; // Increment to invalidate old cache format
 const MAX_CACHE_ENTRY_SIZE = 3000; // Max bytes per cache entry
 
+const DEFAULT_PROVIDER = 'gemini';
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const MAX_CONCURRENT_REQUESTS = 4;
+// Gemini's free tier allows 15 requests and 250K input tokens per minute, and 500 requests per day.
+// Batching keeps the request count low, and the article length cap keeps full batches within the token limit.
+const GEMINI_BATCH_SIZE = 5; // Headlines per request
+const MAX_ARTICLE_LENGTH = 6000; // Characters sent per article
+const MAX_RATE_LIMIT_WAIT_MS = 65 * 1000; // Google's per-minute limits clear within this time
+
 let premium = false; // Track premium status
 let isInitialized = false;
-let counter = 0;
 let articleSummaries = new Map(); // Cache for article summaries
 let ipu = false;
 let autoReplaceHeadlines = false; // Default: disabled
 let lastScrollY = 0;
 let scrollProcessingTimeout = null;
-let isAutomaticProcessing = false;
+const headlinesInProgress = new WeakSet(); // Keeps overlapping runs from paying twice for the same headline
 let rateLimitedUntil = 0;
 let autoRetryTimeout = null;
 const RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
@@ -310,6 +318,87 @@ function ipb() {
   return ipu;
 }
 
+// Free users reserve daily slots before each AI call, so parallel calls can't exceed the limit.
+// Fewer slots than requested may be granted when the limit is close.
+async function reserveDailySlots(count) {
+  if (ipb()) return { granted: count };
+  const slots = await chrome.runtime.sendMessage({ action: 'reserveDailySlots', count });
+  if (!slots || slots.error) {
+    throw new Error('Error checking daily limit');
+  }
+  return slots;
+}
+
+// Give back slots that didn't end up producing a headline
+async function releaseDailySlots(slots, count) {
+  if (!slots?.day || count <= 0) return;
+  try {
+    await chrome.runtime.sendMessage({ action: 'releaseDailySlots', day: slots.day, count });
+  } catch (error) {}
+}
+
+// Users can't choose a model, but settings saved by older versions may still hold an outdated Gemini one
+function getModel(settings) {
+  const provider = settings.apiProvider || DEFAULT_PROVIDER;
+  return provider === 'gemini' ? DEFAULT_MODEL : (settings.model || DEFAULT_MODEL);
+}
+
+// Waiting here for a turn is what keeps us below Gemini's per-minute limit
+async function waitForRequestTurn(apiProvider) {
+  if (apiProvider !== 'gemini') return;
+  const deadline = Date.now() + MAX_RATE_LIMIT_WAIT_MS;
+  while (true) {
+    const turn = await chrome.runtime.sendMessage({ action: 'reserveGeminiRequest' });
+    if (!turn || turn.error) {
+      throw new Error('Error checking rate limit');
+    }
+    if (!turn.waitMs) return;
+    if (Date.now() + turn.waitMs > deadline) {
+      throw new Error(`Rate limit. Try again in ${Math.ceil(turn.waitMs / 1000)} seconds`);
+    }
+    await new Promise(resolve => setTimeout(resolve, turn.waitMs));
+  }
+}
+
+function isDailyQuotaError(error) {
+  return (error?.message || '').includes('Daily quota reached');
+}
+
+// Google resets daily quotas at midnight Pacific time
+function hoursUntilGeminiReset() {
+  const pacificNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+  return Math.ceil(24 - pacificNow.getHours() - pacificNow.getMinutes() / 60);
+}
+
+async function clearLoadingBadge() {
+  try {
+    await chrome.runtime.sendMessage({ action: 'headlineChanged' });
+  } catch (error) {}
+}
+
+function isRateLimitError(error) {
+  const msg = error?.message || '';
+  return msg.includes('Rate limit') || msg.includes('exceeded');
+}
+
+// Like Promise.allSettled, but runs a few tasks at a time and starts no new ones once shouldStop() is true
+async function runWithConcurrency(items, concurrency, shouldStop, task) {
+  const queue = [...items];
+  const results = [];
+  const worker = async () => {
+    while (queue.length > 0 && !shouldStop()) {
+      const item = queue.shift();
+      try {
+        results.push({ status: 'fulfilled', value: await task(item) });
+      } catch (reason) {
+        results.push({ status: 'rejected', reason });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  return results;
+}
+
 // In auto-replace mode there's no guarantee the user will scroll again, so a rate limit
 // needs a self-triggered retry instead of waiting indefinitely for the next scroll event.
 function scheduleAutoRetry(retryAfterSeconds) {
@@ -320,10 +409,7 @@ function scheduleAutoRetry(retryAfterSeconds) {
     autoRetryTimeout = null;
     if (Date.now() < rateLimitedUntil) return; // a newer rate limit pushed the cooldown further out
 
-    isAutomaticProcessing = true;
-    counter = 0;
-    await summarizeHeadlines();
-    isAutomaticProcessing = false;
+    await summarizeHeadlines({ automatic: true });
   }, delayMs);
 }
 
@@ -331,26 +417,29 @@ function scheduleAutoRetry(retryAfterSeconds) {
 function setupScrollListener() {
   let isProcessing = false;
 
-  window.addEventListener('scroll', () => {
+  const processIfScrolled = () => {
     if (!autoReplaceHeadlines || isProcessing) return;
     if (Date.now() < rateLimitedUntil) return;
 
-    const currentScrollY = window.scrollY;
-    const scrollDifference = Math.abs(currentScrollY - lastScrollY);
+    const scrollDifference = Math.abs(window.scrollY - lastScrollY);
 
     if (scrollDifference > 300) {
       clearTimeout(scrollProcessingTimeout);
       scrollProcessingTimeout = setTimeout(async () => {
         isProcessing = true;
-        isAutomaticProcessing = true;
-        lastScrollY = currentScrollY;
-        counter = 0;
-        await summarizeHeadlines();
-        isAutomaticProcessing = false;
-        isProcessing = false;
+        lastScrollY = window.scrollY;
+        try {
+          await summarizeHeadlines({ automatic: true });
+        } finally {
+          isProcessing = false;
+        }
+        // Catch up if the user scrolled further while this run was in progress
+        processIfScrolled();
       }, 500);
     }
-  }, { passive: true });
+  };
+
+  window.addEventListener('scroll', processIfScrolled, { passive: true });
 }
 
 async function initializeContentScript() {
@@ -376,12 +465,18 @@ async function initializeContentScript() {
     if (autoReplaceHeadlines) {
       if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => {
-          setTimeout(() => summarizeHeadlines(), 500);
+          setTimeout(() => summarizeHeadlines({ automatic: true }), 500);
         });
       } else {
-        setTimeout(() => summarizeHeadlines(), 500);
+        setTimeout(() => summarizeHeadlines({ automatic: true }), 500);
       }
       setupScrollListener();
+
+      // Automatic runs never open the key prompt, so without a key point the user to the icon instead
+      const { apiKey } = await chrome.storage.sync.get('apiKey');
+      if (!apiKey) {
+        checkAndShowReminderToast();
+      }
     } else {
       // Premium user with auto-replace off - remind them (once per day)
       checkAndShowReminderToast();
@@ -400,7 +495,6 @@ async function initializeContentScript() {
   // Listen for messages from the background script
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'summarizeHeadlines') {
-      counter = 0;
       rateLimitedUntil = 0;
       summarizeHeadlines();
       sendResponse({status: 'Processing started'});
@@ -408,7 +502,6 @@ async function initializeContentScript() {
       ipu = request.ipb;
       sendResponse({status: 'premium status updated'});
     }
-    return true;
   });
 
   isInitialized = true;
@@ -454,20 +547,26 @@ function addTooltipStyles() {
   document.head.appendChild(style);
 }
 
-async function summarizeHeadlines() {
-  // Check if this is an article page
-  const isArticle = isArticlePage();
-  
-  // STEP 1: Always process linked headlines (homepage-style processing)
+// automatic: true for runs the user didn't start by clicking the icon - these never open popups
+async function summarizeHeadlines({ automatic = false } = {}) {
   try {
-    await summarizeHomepageHeadlines(isArticle);
-  } catch (error) {
-    console.log('Error processing headlines: ' + error.message);
-  }
-  
-  // STEP 2: Additionally check if this is an article page and process the main headline
-  if (isArticle) {
-    await summarizeArticleHeadline();
+    // Check if this is an article page
+    const isArticle = isArticlePage();
+    
+    // STEP 1: Always process linked headlines (homepage-style processing)
+    try {
+      await summarizeHomepageHeadlines(isArticle, automatic);
+    } catch (error) {
+      console.log('Error processing headlines: ' + error.message);
+    }
+    
+    // STEP 2: Additionally check if this is an article page and process the main headline
+    if (isArticle) {
+      await summarizeArticleHeadline();
+    }
+  } finally {
+    // Only a click shows the loading badge
+    if (!automatic) await clearLoadingBadge();
   }
 }
 
@@ -491,7 +590,7 @@ async function summarizeArticleHeadline() {
     const settings = await chrome.storage.sync.get(['apiKey', 'apiProvider', 'model', 'customPrompt', 'systemPrompt', 'preferedLang', 'characterMode']);
     apiKey = settings.apiKey || "";
     apiProvider = settings.apiProvider || "gemini";
-    model = settings.model || "gemini-3.5-flash-lite";
+    model = getModel(settings);
     customPrompt = settings.customPrompt || defaultPrompt;
     systemPrompt = settings.systemPrompt || defaultSystemPrompt;
     preferedLang = settings.preferedLang || "hebrew";
@@ -526,13 +625,15 @@ async function summarizeArticleHeadline() {
     return;
   }
   
-  // Check daily rate limit for free users
-  if (!ipb()) {
-    const limitCheck = await chrome.runtime.sendMessage({ action: 'checkDailyLimit' });
-    if (!limitCheck.canProceed) return;
-  }
+  // The linked headlines of this same run may have just hit the provider's rate limit
+  if (Date.now() < rateLimitedUntil) return;
   
+  let slots = null;
   try {
+    await waitForRequestTurn(apiProvider);
+    slots = await reserveDailySlots(1);
+    if (slots.granted < 1) return;
+    
     const summary = await summarizeContnet(sourceHeadline, content, apiOptions);
     const { headline: newHeadline, summary: articleSummary } = parseAIResponse(summary);
     
@@ -545,13 +646,10 @@ async function summarizeArticleHeadline() {
       showArticleSummaryPanel(articleSummary);
     }
     
-    if (!ipb()) {
-      chrome.runtime.sendMessage({ action: 'incrementDailyCount' }, (usage) => {});
-    }
-    
     chrome.runtime.sendMessage({ action: 'headlineChanged' });
   } catch (error) {
     // Silently skip errors for article headlines
+    await releaseDailySlots(slots, 1);
   }
 }
 
@@ -721,7 +819,7 @@ function showArticleSummaryPanel(summaryText) {
 }
 
 // Original function renamed to handle homepage headlines
-async function summarizeHomepageHeadlines(isArticle = false) {
+async function summarizeHomepageHeadlines(isArticle = false, automatic = false) {
   let apiKey = "";
   let apiProvider = "gemini";
   let model = "";
@@ -740,36 +838,25 @@ async function summarizeHomepageHeadlines(isArticle = false) {
     const settings = await chrome.storage.sync.get(['apiKey', 'apiProvider', 'model', 'customPrompt', 'systemPrompt', 'preferedLang', 'characterMode']);
     apiKey = settings.apiKey || "";
     apiProvider = settings.apiProvider || "gemini";
-    model = settings.model || "gemini-3.5-flash-lite";
+    model = getModel(settings);
     customPrompt = settings.customPrompt || defaultPrompt;
     systemPrompt = settings.systemPrompt || defaultSystemPrompt;
     preferedLang = settings.preferedLang || "hebrew";
     var characterMode = settings.characterMode || "robot";
     if (!apiKey) {
-      if (!isAutomaticProcessing) {
+      if (!automatic) {
         await promptForApiKey('Enter key (one-time setup)');
       }
       return;
     }
   } catch (error) {
-    if (!isAutomaticProcessing) {
+    if (!automatic) {
       await createNotification('Error checking API key. Please try again.');
     }
     return;
   }
   const apiOptions = {"apiKey": apiKey, "apiProvider": apiProvider, "model": model, "customPrompt": customPrompt, "systemPrompt": systemPrompt, "preferedLang": preferedLang, "characterMode": characterMode}; 
   
-  // Check daily rate limit with background script
-  if (!ipb()) {
-    const limitCheck = await chrome.runtime.sendMessage({ action: 'checkDailyLimit' });
-    if (!limitCheck.canProceed) {
-      if (limitCheck.reason === 'dailyLimit' && !isAutomaticProcessing) {
-        await createNotification('Daily limit reached. \n\nTo remove the limit, upgrade to premium!');
-      }
-      return;
-    }
-  }
-
   const limit = 20; // Maximum headlines per click
   let firstHeadlineChanged = false;
 
@@ -850,67 +937,122 @@ async function summarizeHomepageHeadlines(isArticle = false) {
   });
 
   // Process only the top <limit> headlines
+  const candidates = headlines
+    .slice(0, limit)
+    .filter(headline => !headlinesInProgress.has(headline))
+    .map(headline => ({
+      headline,
+      sourceHeadline: headline.textContent,
+      articleUrl: headline.href || headline.closest('a')?.href || headline.querySelector('a')?.href
+    }))
+    .filter(({ articleUrl }) => articleUrl);
+
+  // Notify background to clear badge after first headline changes
+  const onHeadlineChanged = () => {
+    if (firstHeadlineChanged) return;
+    firstHeadlineChanged = true;
+    clearLoadingBadge();
+  };
+
   let rateLimitHit = false;
-  let promises = [];
-  for (let i = counter; i < Math.min(limit + counter, headlines.length); i++) {
-    if (rateLimitHit) break;
-    const headline = headlines[i];
-    const sourceHeadline = headline.textContent;
-    const articleUrl = headline.href || headline.closest('a')?.href || headline.querySelector('a')?.href;
-    if (articleUrl) {
-      promises.push(
-        (async () => {
-          // Check cache first
-          const cached = await getCachedHeadline(articleUrl, sourceHeadline, apiOptions);
-          if (cached) {
-            typeHeadline(headline, `~${cached.newHeadline}`, true);
-            if (ipb() && cached.summary) {
-              articleSummaries.set(articleUrl, cached.summary);
-            }
-            counter++;
-            return;
+  let dailyLimitHit = false;
+  let results = [];
+  candidates.forEach(({ headline }) => headlinesInProgress.add(headline));
+
+  try {
+    // Cached headlines are free and instant, so show them all before any AI call
+    const cacheHits = await Promise.all(candidates.map(async ({ headline, sourceHeadline, articleUrl }) => {
+      const cached = await getCachedHeadline(articleUrl, sourceHeadline, apiOptions);
+      if (!cached) return false;
+
+      typeHeadline(headline, `~${cached.newHeadline}`, true);
+      if (ipb() && cached.summary) {
+        articleSummaries.set(articleUrl, cached.summary);
+      }
+      onHeadlineChanged();
+      return true;
+    }));
+
+    const uncached = candidates.filter((_, i) => !cacheHits[i]);
+    const shouldStop = () => rateLimitHit || dailyLimitHit;
+
+    const batchSize = apiProvider === 'gemini' ? GEMINI_BATCH_SIZE : 1;
+    const batches = [];
+    for (let i = 0; i < uncached.length; i += batchSize) {
+      batches.push(uncached.slice(i, i + batchSize));
+    }
+
+    const processBatch = async (batch) => {
+      const outcomes = [];
+      let slots = null;
+      let unusedSlots = 0;
+      try {
+        // Wait before reserving daily slots, so leaving the page while waiting doesn't use them up
+        await waitForRequestTurn(apiProvider);
+        if (shouldStop()) return outcomes;
+
+        const current = batch.filter(({ headline }) => headline.isConnected);
+        slots = await reserveDailySlots(current.length);
+        unusedSlots = slots.granted;
+        if (slots.granted < current.length) {
+          dailyLimitHit = true;
+        }
+
+        const loaded = await Promise.all(current.slice(0, slots.granted).map(async (item) => {
+          try {
+            return { ...item, content: await fetchContent(item.articleUrl) };
+          } catch (reason) {
+            outcomes.push({ status: 'rejected', reason });
+            return null;
           }
-          
-          // Not in cache - fetch from AI
-          const result = await fetchSummary(sourceHeadline, articleUrl, apiOptions);
-          const { headline: newHeadline, summary } = parseAIResponse(result);
-          
-          // Save to cache
-          await setCachedHeadline(articleUrl, sourceHeadline, newHeadline, summary, apiOptions);
-          
+        }));
+        // Keeps the most prominent headline first, so it's also the first one to be written
+        const articles = loaded.filter(Boolean);
+        if (articles.length === 0) return outcomes;
+
+        const shown = new Set();
+        await summarizeArticles(articles, apiOptions, ({ article, newHeadline, summary }) => {
+          // Streamed results are repeated in the complete response
+          if (shown.has(article)) return;
+          shown.add(article);
+
+          typeHeadline(article.headline, `~${newHeadline}`, false);
+          unusedSlots--;
+          outcomes.push({ status: 'fulfilled', value: true });
+          onHeadlineChanged();
+
           // Cache the summary for tooltip use
           if (ipb()) {
-            articleSummaries.set(articleUrl, summary);
+            articleSummaries.set(article.articleUrl, summary);
           }
 
-          typeHeadline(headline, `~${newHeadline}`, false);
-          counter++;
+          // Save to cache
+          setCachedHeadline(article.articleUrl, article.sourceHeadline, newHeadline, summary, apiOptions);
+        });
+      } catch (error) {
+        if (isRateLimitError(error)) {
+          rateLimitHit = true;
+        }
+        if (!error.message.includes('skipping')) {
+          outcomes.push({ status: 'rejected', reason: error });
+        }
+      } finally {
+        await releaseDailySlots(slots, unusedSlots);
+      }
+      return outcomes;
+    };
 
-          // Update daily count with background script
-          if (!ipb()) {
-            chrome.runtime.sendMessage({ action: 'incrementDailyCount' }, (usage) => {});
-          }
+    const batchResults = await runWithConcurrency(batches, MAX_CONCURRENT_REQUESTS, shouldStop, processBatch);
 
-          // Notify background to clear badge after first headline changes
-          if (!firstHeadlineChanged) {
-            firstHeadlineChanged = true;
-            chrome.runtime.sendMessage({ action: 'headlineChanged' });
-          }
-        })()
-          .catch(error => {
-            if (error.message && error.message.includes('Rate limit')) {
-              rateLimitHit = true;
-            }
-            if (!error.message.includes('skipping')) {
-              throw new Error(error.message);
-            }
-          })
-      );
-    }
+    results = [
+      ...cacheHits.filter(Boolean).map(() => ({ status: 'fulfilled', value: true })),
+      ...batchResults.flatMap(result => result.status === 'fulfilled' ? result.value : [result])
+    ];
+  } finally {
+    candidates.forEach(({ headline }) => headlinesInProgress.delete(headline));
   }
 
-  const results = await Promise.allSettled(promises);
-  const succes = results.filter(result => result.status === 'fulfilled');  
+  const succes = results.filter(result => result.status === 'fulfilled' && result.value);
   const errors = results.filter(result => result.status === 'rejected');
   
   // Show Lashon Hara learning suggestion for clean mode users on Hebrew sites
@@ -918,6 +1060,13 @@ async function summarizeHomepageHeadlines(isArticle = false) {
     checkAndShowLashonHaraToast();
   }
   
+  if (dailyLimitHit) {
+    if (!automatic) {
+      await createNotification('Daily limit reached. \n\nTo remove the limit, upgrade to premium!');
+    }
+    return;
+  }
+
   if (errors.length > 0) {
     // Detect rate limits even on partial failures - otherwise a headline that got rate-limited
     // in a batch where others succeeded would never get a cooldown or retry scheduled at all
@@ -925,7 +1074,7 @@ async function summarizeHomepageHeadlines(isArticle = false) {
     let minRetryAfter = null;
     errors.forEach(e => {
       let msg = e.reason.message || '';
-      if (msg.includes('Rate limit') || msg.includes('exceeded')) {
+      if (isRateLimitError(e.reason)) {
         hasRateLimit = true;
         const match = msg.match(/Try again in (\d+)/);
         if (match) {
@@ -935,15 +1084,23 @@ async function summarizeHomepageHeadlines(isArticle = false) {
       }
     });
 
-    if (hasRateLimit) {
+    const dailyQuotaReached = errors.some(e => isDailyQuotaError(e.reason));
+
+    if (dailyQuotaReached) {
+      // Retrying every few seconds can't help until Google resets the quota
+      rateLimitedUntil = Date.now() + DAILY_RATE_LIMIT_COOLDOWN_MS;
+      scheduleAutoRetry(DAILY_RATE_LIMIT_COOLDOWN_MS / 1000);
+    } else if (hasRateLimit) {
       rateLimitedUntil = Date.now() + (minRetryAfter ? minRetryAfter * 1000 : RATE_LIMIT_COOLDOWN_MS);
       scheduleAutoRetry(minRetryAfter);
     }
 
     // Don't show error notifications on article pages or during auto-processing
-    if (isAutomaticProcessing || isArticle) return;
+    if (automatic || isArticle) return;
 
-    if (hasRateLimit) {
+    if (dailyQuotaReached) {
+      await createNotification(`Your Google API key has reached its daily limit.\n\nGoogle resets it in about ${hoursUntilGeminiReset()} hours.`);
+    } else if (hasRateLimit) {
       let summary = minRetryAfter !== null
         ? `Rate limit. Try again in ${minRetryAfter} seconds`
         : 'Rate limit. Try again in a few moments';
@@ -1324,19 +1481,155 @@ function positionTooltip(element, tooltip) {
   tooltip.style.zIndex = '10000';
 }
 
-async function fetchSummary(sourceHeadline, url, options) {
-  let summary = "";
-  try {
-    const content = await fetchContent(url);
-    summary = await summarizeContnet(
-      sourceHeadline,
-      content,
-      options
-    );
-  } catch (error) {
-    throw new Error(error.message);
+// Calls onResult for each article as soon as its result is ready. May report the same article more than once.
+async function summarizeArticles(articles, options, onResult) {
+  const summarizeOne = async (article) => {
+    const { headline, summary } = parseAIResponse(await summarizeContnet(article.sourceHeadline, article.content, options));
+    onResult({ article, newHeadline: headline, summary });
+  };
+
+  if (articles.length === 1) {
+    await summarizeOne(articles[0]);
+    return;
   }
-  return summary;
+
+  try {
+    await summarizeBatch(articles, options, onResult);
+    return;
+  } catch (error) {
+    if (!error.isEmptyResponse) throw error;
+  }
+
+  // Google returns nothing when it blocks the content, so one article could keep blocking its whole batch
+  for (const article of articles) {
+    try {
+      await waitForRequestTurn(options.apiProvider);
+      await summarizeOne(article);
+    } catch (error) {
+      if (isRateLimitError(error)) break;
+    }
+  }
+}
+
+async function summarizeBatch(articles, options, onResult) {
+  const articlesText = articles.map(({ sourceHeadline, content }, i) => `=== Article id ${i + 1} ===
+Original: ${sourceHeadline}
+Maximum "new_headline" length: ${sourceHeadline.length} characters - shorter is fine, longer is not allowed
+Article: ${content}`).join('\n\n');
+
+  const prompt = `${getUserPrompt(options)}
+
+There are ${articles.length} separate articles below. Follow the instructions above for each article on its own, and never use facts from one article in the result of another.
+
+${articlesText}
+
+IMPORTANT: You must return your response in this exact JSON format, with exactly one item per article:
+[{"id": <the article id>, "new_headline": "<your rewritten headline>", "article_summary": "${getSummaryInstruction(options)}"}]
+
+If the headline or summary contains quotation marks (for example Hebrew abbreviations like שב"כ), escape them as \\" inside the JSON string values so the JSON stays valid.
+
+Do not add any text before or after the JSON. Only return the JSON array.`;
+
+  const showResults = (text) => {
+    const results = parseBatchResponse(text, articles);
+    results.forEach(onResult);
+    return results.length;
+  };
+
+  const text = await callAI(prompt, options, { batchSize: articles.length, onPartialText: showResults });
+  if (showResults(text) === 0) {
+    // Also happens when Google blocks the content after it already started writing
+    throw emptyResponseError();
+  }
+}
+
+function emptyResponseError() {
+  const error = new Error('The AI returned an empty response');
+  error.isEmptyResponse = true;
+  return error;
+}
+
+function parseBatchResponse(text, articles) {
+  let items;
+  try {
+    items = JSON.parse(text);
+  } catch (error) {
+    // A partial or cut-off response still contains the complete items before the cut
+    items = (text.match(/\{[^{}]*\}/g) || []).flatMap(item => {
+      try {
+        return [JSON.parse(item)];
+      } catch (e) {
+        return [];
+      }
+    });
+  }
+  if (!Array.isArray(items)) return [];
+
+  const results = new Map();
+  items.forEach(item => {
+    const article = articles[Number(item?.id) - 1];
+    if (!article || results.has(article)) return;
+    try {
+      const { headline, summary } = parseAIResponse(JSON.stringify(item));
+      results.set(article, { article, newHeadline: headline, summary });
+    } catch (error) {}
+  });
+  return [...results.values()];
+}
+
+function getSummaryInstruction({ characterMode }) {
+  return characterMode === 'clean'
+    ? '<2-3 sentence summary of the article that follows the same clean speech rules - no names, no negativity, no inappropriate content, but still informative with key facts>'
+    : '<2-3 sentence objective summary of the article>';
+}
+
+function getUserPrompt({ customPrompt, preferedLang }) {
+  return preferedLang != 'english'
+    ? `${customPrompt}(if content in ${preferedLang} generate ${preferedLang} headline).`
+    : customPrompt;
+}
+
+// Callers must get a turn from waitForRequestTurn first.
+// onPartialText gets the text written so far, each time another part of it is complete.
+async function callAI(prompt, { apiKey, apiProvider, model, systemPrompt }, { batchSize = 1, onPartialText } = {}) {
+  const streamId = onPartialText ? `${Date.now()}-${Math.random()}` : null;
+  const onMessage = (message, sender, sendResponse) => {
+    if (message.action !== 'AIpartial' || message.streamId !== streamId) return;
+    sendResponse({ status: 'received' });
+    onPartialText(message.text);
+  };
+
+  const send = () => chrome.runtime.sendMessage({
+    action: 'AIcall',
+    prompt,
+    apiKey,
+    model,
+    systemPrompt,
+    apiProvider,
+    batchSize,
+    streamId
+  });
+
+  let response;
+  if (streamId) chrome.runtime.onMessage.addListener(onMessage);
+  try {
+    response = await send();
+    if (response?.retryable) {
+      // The key is also used elsewhere (another device or app). Wait as long as Google asked and try once more
+      await waitForRequestTurn(apiProvider);
+      response = await send();
+    }
+  } finally {
+    if (streamId) chrome.runtime.onMessage.removeListener(onMessage);
+  }
+
+  if (!response || response.error) {
+    throw new Error('Error fetching AI summary ' + response?.error);
+  }
+  if (!response.summary) {
+    throw emptyResponseError();
+  }
+  return response.summary;
 }
 
 // Send a message to the background script to fetch a summary
@@ -1387,23 +1680,17 @@ async function fetchContent(url) {
     throw new Error('Error extracting article content');
   }
   
-  return content;
+  return content.replace(/\s+/g, ' ').slice(0, MAX_ARTICLE_LENGTH);
 }
 
 async function summarizeContnet(sourceHeadline, content, options) {
-  const { apiKey, apiProvider, model, customPrompt, systemPrompt, preferedLang, characterMode } = options;
-  
-  const summaryInstruction = characterMode === 'clean'
-    ? '<2-3 sentence summary of the article that follows the same clean speech rules - no names, no negativity, no inappropriate content, but still informative with key facts>'
-    : '<2-3 sentence objective summary of the article>';
-  
   const systemInstructions = `
 
 Original: ${sourceHeadline}
 Article: ${content}
 
 IMPORTANT: You must return your response in this exact JSON format:
-{"new_headline": "<your rewritten headline>", "article_summary": "${summaryInstruction}"}
+{"new_headline": "<your rewritten headline>", "article_summary": "${getSummaryInstruction(options)}"}
 
 The original headline is ${sourceHeadline.length} characters long. "new_headline" must be no longer than ${sourceHeadline.length} characters - shorter is fine, longer is not allowed.
 
@@ -1411,24 +1698,7 @@ If the headline or summary contains quotation marks (for example Hebrew abbrevia
 
 Do not add any text before or after the JSON. Only return the JSON object.`;
 
-  let prompt = customPrompt;
-  if (preferedLang != 'english') {
-    prompt += `(if content in ${preferedLang} generate ${preferedLang} headline).`;
-  } 
-  prompt += systemInstructions;
-  const response = await chrome.runtime.sendMessage({
-    action: 'AIcall',
-    sourceHeadline,
-    prompt,
-    apiKey,
-    model,
-    systemPrompt,
-    apiProvider
-  });
-  if (!response || response?.error || !response.summary) {
-    throw new Error('Error fetching AI summary ' + response?.error);
-  }
-  return response.summary;
+  return callAI(getUserPrompt(options) + systemInstructions, options);
 }
 
 async function getApiKey() {
@@ -1574,7 +1844,7 @@ function createApiKeyPrompt(message, currentKey = '') {
   `;
 
   const helpText = document.createElement('p');
-  helpText.textContent = 'Your key is safe and stored locally';
+  helpText.textContent = 'Your key is saved in your browser and synced to your own devices';
   helpText.style.cssText = `
     font-size: 12px;
     color: #666;
@@ -2019,6 +2289,7 @@ function createNotificationPrompt(message) {
 }
 
 async function promptForApiKey(message, currentKey = '') {
+  clearLoadingBadge();
   return new Promise((resolve, reject) => {
     const { overlay, input, submitButton, cancelButton } = createApiKeyPrompt(message, currentKey);
     document.body.appendChild(overlay);
@@ -2026,7 +2297,8 @@ async function promptForApiKey(message, currentKey = '') {
     submitButton.onclick = async () => {
       const apiKey = input.value.trim();
       if (apiKey) {
-        await chrome.storage.sync.set({ apiKey });
+        // This prompt only offers Gemini keys, so a previously selected provider must not stay active
+        await chrome.storage.sync.set({ apiKey, apiProvider: DEFAULT_PROVIDER, model: DEFAULT_MODEL });
         // Show step 2: mode selection
         showModeSelectionStep(overlay, () => {
           summarizeHeadlines();
@@ -2229,6 +2501,7 @@ function showModeSelectionStep(overlay, onComplete) {
 }
 
 async function createNotification(message) {
+  clearLoadingBadge();
   return new Promise((resolve, reject) => {
     const { overlay, cancelButton } = createNotificationPrompt(message);
     document.body.appendChild(overlay);

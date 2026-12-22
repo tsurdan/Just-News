@@ -94,7 +94,7 @@
         "https://*.seekingalpha.com/*",
         "https://*.zerohedge.com/*",
         "https://*.news.google.com/*",
-        "https://*.ice.co.il/",
+        "https://*.ice.co.il/*",
         "https://*.yahoo.com/*",
         "https://*.abcnews.go.com/*",
         "https://*.abcnews.com/*",
