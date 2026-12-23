@@ -7,6 +7,7 @@
 ---
 ![KP1mFZOFQaGl_1280_800](https://github.com/user-attachments/assets/ae2a1c74-91b9-4a77-981f-262870f9729a)
 
+
 ## 🧠 How It Works
 
 - Scans the page for visible news headlines.
@@ -31,6 +32,7 @@
 ### Free Version
 - Clean, informative, non-clickbait headlines
 - Multi-language support  
+- Works on X and Facebook: adds a box with a clear headline and a short summary above every post, including the news article it links to
 - Lightweight and fast
 - Daily usage limit
 
@@ -39,6 +41,7 @@
 - Multiple rewriting modes (Cynic, Optimist, Conspirator)
 - Custom prompt modes
 - Summarization on hover
+- Auto mode: headlines are replaced by themselves as you scroll
 
 ---
 
@@ -46,12 +49,13 @@
 
 Just News is designed with privacy in mind:
 
-- No tracking
+- No tracking of the sites you visit or what you read
+- Anonymous usage statistics are off unless you choose to share them
 - No ads
 - No personal data collection
 - Article content is sent only to selected LLM API for headline rewriting
-- Your API key and premium status are stored **only in your browser's local storage**
-- Usage counters for free tier limits are tracked locally only
+- Your API key, premium status and settings are saved in **your browser's sync storage**, so they are shared between your own devices when browser sync is on. We never receive them
+- Usage counters for free tier limits and cached headlines are kept on your device only
 
 For more details check the `privacy policy.md` file
 
@@ -70,7 +74,8 @@ For more details check the `privacy policy.md` file
 ## 🤝 Contributing
 
 Want to improve or extend the extension? Contributions are welcome!
-You can find bugs or feature suggestions in the repo issues
+You can find bugs or feature suggestions in the repo issues.
+Missing a website? [Request it here](https://github.com/tsurdan/Just-News/issues/new?template=request_new_website.md), or from the extension's options page.
 
 1. Fork this repository
 2. Create a new branch: `git checkout -b feature/my-feature`
@@ -85,4 +90,5 @@ Please open issues for bugs or feature suggestions. Let's make the news readable
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).
-Demo image credit to [hotpot.ai](https://hotpot.ai/templates/chrome-promotional-marquee) 
+
+Demo image credit to [hotpot.ai](https://hotpot.ai/templates/chrome-promotional-marquee)

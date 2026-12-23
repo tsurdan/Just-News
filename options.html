@@ -519,6 +519,81 @@
       white-space: nowrap;
     }
 
+    /* Advanced Section */
+    .advanced {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid #eee;
+    }
+
+    .advanced summary {
+      width: fit-content;
+      margin-bottom: 10px;
+      font-size: 0.85em;
+      font-weight: 600;
+      color: #777;
+      cursor: pointer;
+    }
+
+    .advanced summary:hover {
+      color: #4285F4;
+    }
+
+    .advanced label {
+      font-weight: 500;
+      color: #555;
+    }
+
+    .advanced a {
+      font-size: 0.8em;
+      color: #4285F4;
+    }
+
+    .advanced select,
+    .advanced input[type="text"] {
+      border-color: #d5dbe3;
+    }
+
+    .advanced button {
+      background: #fff;
+      color: #4285F4;
+      border: 1px solid #d5dbe3;
+      padding: 7px 14px;
+      font-size: 0.85em;
+    }
+
+    .advanced button:hover {
+      border-color: #4285F4;
+      transform: none;
+      box-shadow: none;
+    }
+
+    /* Request a Website */
+    .request-site {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 4px;
+    }
+
+    .request-site label {
+      margin: 0;
+      white-space: nowrap;
+    }
+
+    .request-site input {
+      flex: 1;
+      min-width: 0;
+      margin: 0;
+    }
+
+    .request-site-hint {
+      min-height: 1.3em;
+      margin: 0;
+      font-size: 0.75em;
+      color: #888;
+    }
+
     /* Buttons */
     .btn-row {
       display: flex;
@@ -645,24 +720,24 @@
     <div id="step1">
       <label for="apiProvider">API Provider:</label>
       <div class="api-provider-container">
-        <img src="more icons/gemini.png" alt="Gemini" class="api-provider-icon" id="providerIcon">
+        <img src="more-icons/gemini.png" alt="Gemini" class="api-provider-icon" id="providerIcon">
         <div class="custom-select">
           <div class="select-selected" id="selectSelected">Gemini</div>
           <div class="select-items select-hide" id="selectItems">
             <div data-value="gemini" class="same-as-selected">
-              <img src="more icons/gemini.png" alt="Gemini">
+              <img src="more-icons/gemini.png" alt="Gemini">
               Gemini
             </div>
             <div data-value="groq">
-              <img src="more icons/groq.png" alt="Groq">
+              <img src="more-icons/groq.png" alt="Groq">
               Groq
             </div>
             <div data-value="openai">
-              <img src="more icons/openai.png" alt="OpenAI">
+              <img src="more-icons/openai.png" alt="OpenAI">
               OpenAI
             </div>
             <div data-value="claude">
-              <img src="more icons/claude.png" alt="Claude">
+              <img src="more-icons/claude.png" alt="Claude">
               Claude
             </div>
           </div>
@@ -687,12 +762,12 @@
         <div class="section-header">Free Modes</div>
         <div class="basic-modes-container">
           <div class="character-mode selected" data-mode="robot">
-            <img src="more icons/robot.png" alt="Robot" class="character-icon">
+            <img src="more-icons/robot.png" alt="Robot" class="character-icon">
             <span class="character-name">Robot</span>
             <span class="character-description">Factual & objective</span>
           </div>
           <div class="character-mode" data-mode="clean">
-            <img src="more icons/clean.png" alt="Clean" class="character-icon">
+            <img src="more-icons/clean.png" alt="Clean" class="character-icon">
             <span class="character-name">Clean</span>
             <span class="character-description">Family-friendly & ethical</span>
           </div>
@@ -707,19 +782,19 @@
         </div>
         <div class="premium-modes-container" id="premiumContainer">
           <div class="character-mode" data-mode="cynic">
-            <img src="more icons/cynic.png" alt="Cynic" class="character-icon">
+            <img src="more-icons/cynic.png" alt="Cynic" class="character-icon">
             <span class="character-name">Cynic</span>
           </div>
           <div class="character-mode" data-mode="optimist">
-            <img src="more icons/optimist.png" alt="Optimist" class="character-icon">
+            <img src="more-icons/optimist.png" alt="Optimist" class="character-icon">
             <span class="character-name">Optimist</span>
           </div>
           <div class="character-mode" data-mode="conspirator">
-            <img src="more icons/conspirator.png" alt="Conspirator" class="character-icon">
+            <img src="more-icons/conspirator.png" alt="Conspirator" class="character-icon">
             <span class="character-name">Conspirator</span>
           </div>
           <div class="character-mode" data-mode="custom">
-            <img src="more icons/custom.png" alt="Custom" class="character-icon">
+            <img src="more-icons/custom.png" alt="Custom" class="character-icon">
             <span class="character-name">Custom</span>
           </div>
         </div>
@@ -744,6 +819,9 @@
       <input type="checkbox" id="autoReplaceHeadlines">
     </div>
 
+    <details class="advanced">
+    <summary>Advanced</summary>
+
     <!-- Language Selector -->
     <div class="language-selector">
       <label for="preferedLang">Output Language:</label>
@@ -759,6 +837,22 @@
       </select>
     </div>
 
+    <!-- Usage Statistics -->
+    <div class="auto-replace-section">
+      <label for="sendStats">Share anonymous usage statistics</label>
+      <input type="checkbox" id="sendStats">
+      <a href="https://github.com/tsurdan/Just-News/blob/main/privacy%20policy.md#usage-statistics" target="_blank">details</a>
+    </div>
+
+    <!-- Request a Website -->
+    <form class="request-site" id="requestSiteForm">
+      <label for="requestSite">Missing a website?</label>
+      <input type="text" id="requestSite" placeholder="example.com" autocomplete="off" maxlength="200">
+      <button type="submit">Request</button>
+    </form>
+    <p class="request-site-hint" id="requestSiteHint">Opens our GitHub page (free account needed)</p>
+    </details>
+
     <!-- Action Buttons -->
     <div class="btn-row">
       <button id="resetBtn" type="button" class="reset-btn">Reset</button>
@@ -773,4 +867,3 @@
   <script src="options.js"></script>
 </body>
 </html>
-

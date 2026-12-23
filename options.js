@@ -90,8 +90,17 @@
 
   let ipu = false;
 
+  // Firefox 140 and later has its own permission for usage statistics
+  const statsPermission = { data_collection: ['technicalAndInteraction'] };
+  const sendStats = document.getElementById('sendStats');
+  let needsStatsPermission = false;
+  browser.permissions.getAll().then(({ data_collection: granted }) => {
+    needsStatsPermission = !!granted;
+  });
+
   // Load saved settings
-  chrome.storage.sync.get(['apiProvider', 'apiKey', 'customPrompt', 'systemPrompt', 'characterMode', 'modifiedPrompts', 'premium', 'preferedLang', 'autoReplaceHeadlines'], (data) => {
+  chrome.storage.sync.get(['apiProvider', 'apiKey', 'customPrompt', 'systemPrompt', 'characterMode', 'modifiedPrompts', 'premium', 'preferedLang', 'autoReplaceHeadlines', 'sendStats'], (data) => {
+    sendStats.checked = data.sendStats === true;
     ipu = !!data.premium;
     updatePremiumUI(ipu);
     if (data.preferedLang) {
@@ -258,6 +267,34 @@
     loadPromptsForMode(currentCharacterMode);
   }
 
+  // Opens a GitHub issue with the requested website already filled in
+  const requestSiteHint = document.getElementById('requestSiteHint');
+  document.getElementById('requestSiteForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const input = document.getElementById('requestSite').value.trim();
+    let host;
+    try {
+      host = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`).hostname.replace(/^www\./, '');
+    } catch (error) {}
+    if (!host || !host.includes('.')) {
+      requestSiteHint.textContent = 'Please enter a website address, like example.com';
+      return;
+    }
+
+    const isSupported = chrome.runtime.getManifest().content_scripts
+      .flatMap(script => script.matches)
+      .map(pattern => pattern.replace(/^https:\/\/(\*\.)?/, '').replace(/\/.*$/, ''))
+      .some(supported => host === supported || host.endsWith(`.${supported}`));
+    if (isSupported) {
+      requestSiteHint.textContent = `${host} is already supported. Open it and click the Just News icon.`;
+      return;
+    }
+
+    requestSiteHint.textContent = 'Opening our GitHub page...';
+    const title = encodeURIComponent(`Please support ${host}`);
+    window.open(`https://github.com/tsurdan/Just-News/issues/new?template=request_new_website.md&title=${title}`);
+  });
+
   // Custom dropdown functionality
   selectSelected.addEventListener('click', () => {
     selectItems.classList.toggle('select-hide');
@@ -299,7 +336,7 @@
   function updateProviderIcon() {
     const iconElement = document.getElementById('providerIcon');
     const selectedValue = apiProvider.value;
-    iconElement.src = `more icons/${selectedValue}.png`;
+    iconElement.src = `more-icons/${selectedValue}.png`;
     iconElement.alt = selectedValue.charAt(0).toUpperCase() + selectedValue.slice(1);
     updateApiKeyLink();
   }
@@ -333,6 +370,10 @@
       apiKey.value = apiKey.dataset.real;
     }
   });
+  // Track every edit, so clearing the field or typing a short value also replaces the stored key
+  apiKey.addEventListener('input', () => {
+    apiKey.dataset.real = apiKey.value;
+  });
   // When user blurs the key input, mask it again
   apiKey.addEventListener('blur', () => {
     if (apiKey.value && apiKey.value.length > 6) {
@@ -341,7 +382,11 @@
     }
   });
 
-  saveBtn.onclick = () => {
+  saveBtn.onclick = async () => {
+    // Firefox only shows its question right after the click, so it must come before anything else
+    if (sendStats.checked && needsStatsPermission && !(await browser.permissions.request(statsPermission))) {
+      sendStats.checked = false;
+    }
     saveCurrentPrompts();
     
     // Validate custom mode prompts
@@ -373,7 +418,8 @@
       characterMode: currentCharacterMode,
       modifiedPrompts: modifiedPrompts,
       preferedLang: preferedLang.value,
-      autoReplaceHeadlines: autoReplaceCheckbox ? autoReplaceCheckbox.checked : false
+      autoReplaceHeadlines: autoReplaceCheckbox ? autoReplaceCheckbox.checked : false,
+      sendStats: sendStats.checked
     }, () => {
       status.textContent = 'Saved!';
       status.style.color = '#4285F4';
@@ -399,6 +445,7 @@
           if (wasPremium) {
             chrome.storage.sync.set({ premium: true });
           }
+          sendStats.checked = false;
           apiProvider.value = 'gemini';
           selectSelected.textContent = 'Gemini';
           document.querySelectorAll('.select-items div').forEach(div => {
@@ -433,4 +480,3 @@
     }
   };
 });
-
