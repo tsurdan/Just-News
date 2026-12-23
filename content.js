@@ -27,7 +27,6 @@ let ipu = false;
 let autoReplaceHeadlines = false; // Default: disabled
 let lastScrollY = 0;
 let scrollProcessingTimeout = null;
-const elementsWithTooltip = new WeakSet();
 const headlinesInProgress = new WeakSet(); // Keeps overlapping runs from paying twice for the same headline
 let outstandingSlots = null; // Daily slots reserved by this page that haven't produced a headline yet
 let rateLimitedUntil = 0;
@@ -577,7 +576,11 @@ function showPostBox({ root, boxTarget }, headline, summary) {
 }
 
 function showResult(item, newHeadline, summary, fromCache) {
-  item.headlines.forEach(headline => typeHeadline(headline, `~${newHeadline}`, fromCache));
+  item.headlines.forEach(headline => {
+    typeHeadline(headline, `~${newHeadline}`, fromCache);
+    const link = headline.root.closest('a[href]') || headline.root.querySelector('a[href]');
+    if (link) articleSummaries.set(getSummaryKey(link.href), summary);
+  });
   if (!item.isPost) return;
   showPostBox(item, `~${newHeadline}`, summary);
   socialResults.set(getSocialKey(item), { newHeadline, summary });
@@ -799,6 +802,16 @@ function hoursUntilGeminiReset() {
   return Math.ceil(24 - pacificNow.getHours() - pacificNow.getMinutes() / 60);
 }
 
+// The background only keeps these totals if the user agreed to share statistics
+function countUsage(counts) {
+  chrome.runtime.sendMessage({ action: 'countUsage', counts }).catch(() => {});
+}
+
+function countErrors(errors) {
+  const rateLimits = errors.filter(isRateLimitError).length;
+  return { rateLimits, errors: errors.length - rateLimits };
+}
+
 async function clearLoadingBadge() {
   try {
     await chrome.runtime.sendMessage({ action: 'headlineChanged' });
@@ -920,6 +933,7 @@ async function initializeContentScript() {
   
   // Add tooltip styles to the page
   addTooltipStyles();
+  setupTooltips();
   if (SOCIAL_SITE) keepSocialResultsVisible();
 
   // Leaving the page stops the run, so headlines that weren't shown yet shouldn't count
@@ -1049,8 +1063,9 @@ async function summarizeArticleHeadline(automatic) {
   const cached = await getCachedHeadline(articleUrl, sourceHeadline, apiOptions);
   if (cached) {
     typeHeadline(headline, `~${cached.newHeadline}`, true);
+    countUsage({ cached: 1 });
     if (cached.summary) {
-      articleSummaries.set(articleUrl, cached.summary);
+      articleSummaries.set(getSummaryKey(articleUrl), cached.summary);
       // The panel covers the article, so a summary of only a part of it isn't enough
       if (content.isFull) panelOpened = showArticleSummaryPanel(cached.summary);
     }
@@ -1070,17 +1085,19 @@ async function summarizeArticleHeadline(automatic) {
     const { newHeadline, summary: articleSummary } = await summarizeContnet({ sourceHeadline, content }, apiOptions);
     
     typeHeadline(headline, `~${newHeadline}`, false);
+    countUsage({ headlines: 1 });
     useDailySlot();
     await setCachedHeadline(articleUrl, sourceHeadline, newHeadline, articleSummary, apiOptions);
     
     if (articleSummary) {
-      articleSummaries.set(articleUrl, articleSummary);
+      articleSummaries.set(getSummaryKey(articleUrl), articleSummary);
       if (content.isFull) panelOpened = showArticleSummaryPanel(articleSummary);
     }
     
     chrome.runtime.sendMessage({ action: 'headlineChanged' });
   } catch (error) {
     await releaseDailySlots(slots, 1);
+    countUsage(countErrors([error]));
     if (!automatic) showReminderToast(describeError(error));
   }
   return panelOpened;
@@ -1349,6 +1366,7 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
 
   let rateLimitHit = false;
   let dailyLimitHit = false;
+  let cacheHitCount = 0;
   let results = [];
   candidates.forEach(({ root }) => headlinesInProgress.add(root));
 
@@ -1360,13 +1378,11 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
       if (!cached) return false;
 
       showResult(item, cached.newHeadline, cached.summary, true);
-      if (ipb() && cached.summary) {
-        articleSummaries.set(articleUrl, cached.summary);
-      }
       onHeadlineChanged();
       return true;
     }));
 
+    cacheHitCount = cacheHits.filter(Boolean).length;
     const uncached = candidates.filter((_, i) => !cacheHits[i]);
     const shouldStop = () => rateLimitHit || dailyLimitHit;
 
@@ -1411,11 +1427,6 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
           outcomes.push({ status: 'fulfilled', value: true });
           onHeadlineChanged();
 
-          // Cache the summary for tooltip use
-          if (ipb()) {
-            articleSummaries.set(article.articleUrl, summary);
-          }
-
           // Save to cache
           setCachedHeadline(article.articleUrl, article.sourceHeadline, newHeadline, summary, apiOptions);
         });
@@ -1444,6 +1455,9 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
 
   const succes = results.filter(result => result.status === 'fulfilled' && result.value);
   const errors = results.filter(result => result.status === 'rejected');
+  if (results.length > 0) {
+    countUsage({ headlines: succes.length - cacheHitCount, cached: cacheHitCount, ...countErrors(errors.map(({ reason }) => reason)) });
+  }
   
   // Show Lashon Hara learning suggestion for clean mode users on Hebrew sites
   if (succes.length > 0 && apiOptions.characterMode === 'clean' && window.location.hostname.endsWith('.co.il')) {
@@ -1762,6 +1776,7 @@ function keepHeadline(root, original, text) {
     // The widget may cut the text at a different place than before
     if (!restored || restored.text.slice(0, 20) !== original.slice(0, 20)) return;
     setHeadlineText(restored, text);
+    restored.container.classList.add('just-news-processed-headline');
     if (--restoresLeft === 0) observer.disconnect();
   });
   observer.observe(root, { childList: true, characterData: true, subtree: true });
@@ -1781,10 +1796,6 @@ function typeHeadline(headline, text, fromCache = false) {
 
   const finish = (shown) => {
     shown.container.classList.add('just-news-processed-headline');
-    if (ipb()) {
-      setupTooltip(shown.container);
-    }
-
     keepHeadline(shown.root, headline.text, text);
   };
 
@@ -1820,94 +1831,91 @@ function typeHeadline(headline, text, fromCache = false) {
   }, 50);
 }
 
-// Setup tooltip functionality for a processed headline
-function setupTooltip(element) {
-  if (elementsWithTooltip.has(element)) return;
-  elementsWithTooltip.add(element);
+// The part after # only marks a place in the page
+function getSummaryKey(url) {
+  return url.split('#')[0];
+}
 
-  let tooltip = null;
-  let tooltipTimeout = null;
-  const link = element.closest('a[href]') || element.querySelector('a[href]');
-  const articleUrl = link ? getLinkTarget(link) : window.location.href;
-  
-  if (!articleUrl) return;
-  
-  element.addEventListener('mouseenter', () => {
-    // Skip tooltip if article summary panel is already on the page
-    if (document.querySelector('.just-news-summary-panel')) return;
-    
-    if (tooltipTimeout) {
-      clearTimeout(tooltipTimeout);
-    }
-    
-    tooltipTimeout = setTimeout(() => {
-      tooltip = document.createElement('div');
-      tooltip.className = 'just-news-tooltip';
-      
-      if (articleSummaries.has(articleUrl)) {
-        const summary = articleSummaries.get(articleUrl);
-        tooltip.textContent = summary;
-      } else {
-        tooltip.textContent = 'Summary unavailable';
-      }
-      document.body.appendChild(tooltip);
-      setTimeout(() => {
-        positionTooltip(element, tooltip);
-        tooltip.classList.add('show');
-      }, 10);
-    }, 500);
-  });
-  
-  element.addEventListener('mouseleave', () => {
-    if (tooltipTimeout) {
-      clearTimeout(tooltipTimeout);
-      tooltipTimeout = null;
-    }
-    
-    if (tooltip && tooltip.parentNode) {
-      tooltip.classList.remove('show');
-      setTimeout(() => {
-        if (tooltip && tooltip.parentNode) {
-          document.body.removeChild(tooltip);
-        }
-      }, 300);
-      tooltip = null;
-    }
+// The rewritten headline under the mouse, or any other link to the same article, like its photo
+function findTooltipTarget(hovered) {
+  const link = hovered.closest?.('a[href]');
+  if (link) {
+    const key = getSummaryKey(link.href);
+    return articleSummaries.has(key) ? { element: link, summary: articleSummaries.get(key) } : null;
+  }
+  const headline = hovered.closest?.('.just-news-processed-headline');
+  if (!headline) return null;
+  // An empty link beside the text can make a whole heading clickable
+  const innerLink = (headline.closest('h1, h2, h3, h4, h5, h6') || headline).querySelector('a[href]');
+  return {
+    element: headline,
+    summary: articleSummaries.get(getSummaryKey(innerLink ? innerLink.href : location.href)),
+    isPageTitle: !innerLink
+  };
+}
+
+// Many sites keep the original headline in a "title" attribute, which the browser shows as a tooltip of its own
+function removeNativeTooltips(element) {
+  const elements = [element, ...element.querySelectorAll('[title]')];
+  for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) elements.push(parent);
+  elements.forEach(e => {
+    if (countWords(e.getAttribute('title') || '') >= 3) e.removeAttribute('title');
   });
 }
 
-// Position tooltip relative to the element
+// Listens on the whole page, because sites often replace the headline's element after it was rewritten
+function setupTooltips() {
+  let current = null;
+  let tooltip = null;
+  let timeout = null;
+
+  const hide = () => {
+    clearTimeout(timeout);
+    current = null;
+    if (!tooltip) return;
+    const old = tooltip;
+    tooltip = null;
+    old.classList.remove('show');
+    setTimeout(() => old.remove(), 300);
+  };
+
+  document.addEventListener('mouseover', event => {
+    const target = findTooltipTarget(event.target);
+    if (target && target.element === current) return;
+    hide();
+    if (!target) return;
+    current = target.element;
+    removeNativeTooltips(current);
+    // The page's own summary is already shown in the panel
+    if (!ipb() || (target.isPageTitle && document.querySelector('.just-news-summary-panel'))) return;
+
+    timeout = setTimeout(() => {
+      if (!target.element.isConnected) return;
+      tooltip = document.createElement('div');
+      tooltip.className = 'just-news-tooltip';
+      tooltip.dir = 'auto';
+      tooltip.textContent = target.summary || 'Summary unavailable';
+      document.body.appendChild(tooltip);
+      positionTooltip(target.element.querySelector('.just-news-processed-headline') || target.element, tooltip);
+      requestAnimationFrame(() => tooltip?.classList.add('show'));
+    }, 500);
+  }, true);
+  document.documentElement.addEventListener('mouseleave', hide);
+  window.addEventListener('scroll', hide, { passive: true });
+}
+
+// Position tooltip below the element, or above it if there is no room
 function positionTooltip(element, tooltip) {
-  const rect = element.getBoundingClientRect();
-  const viewportWidth = window.innerWidth;
-  const viewportHeight = window.innerHeight;
-  
-  let x = rect.left + (rect.width / 2);
-  let y = rect.bottom + 10;
-  
-  const tooltipWidth = 350;
-  const tooltipHeight = 100;
-  
-  x = x - (tooltipWidth / 2);
-  
-  if (x + tooltipWidth > viewportWidth - 10) {
-    x = viewportWidth - tooltipWidth - 10;
-  }
-  if (x < 10) {
-    x = 10;
-  }
-  
-  if (y + tooltipHeight > viewportHeight - 10) {
-    y = rect.top - tooltipHeight - 10;
-  }
-  if (y < 10) {
-    y = rect.bottom + 10;
-  }
-  
-  tooltip.style.left = x + 'px';
-  tooltip.style.top = y + 'px';
   tooltip.style.position = 'fixed';
-  tooltip.style.zIndex = '10000';
+  tooltip.style.zIndex = '2147483646';
+  const rect = element.getBoundingClientRect();
+  const { offsetWidth: width, offsetHeight: height } = tooltip;
+  const fit = (value, size, available) => Math.max(10, Math.min(value, available - size - 10));
+
+  let y = rect.bottom + 10;
+  if (y + height > window.innerHeight - 10 && rect.top - height - 10 >= 10) y = rect.top - height - 10;
+  tooltip.style.left = `${fit(rect.left + rect.width / 2 - width / 2, width, window.innerWidth)}px`;
+  tooltip.style.top = `${fit(y, height, window.innerHeight)}px`;
 }
 
 // Calls onResult once for each article, as soon as its result is ready
@@ -1961,6 +1969,23 @@ function describeOriginal(headline, isPost) {
     : headline;
 }
 
+// The model copies the " of words like יו"ר into its answer, where it ends the JSON string in the middle of the text
+function replaceStraightQuotes(text) {
+  return text
+    .replace(/([\u05D0-\u05EA])"(?=[\u05D0-\u05EA])/g, '$1״')
+    .replace(/(^|[\s([\-–—])"/g, '$1“')
+    .replace(/"/g, '”');
+}
+
+// A headline that was cut in the middle anyway is much shorter than the one it replaces
+function isCutOff(newHeadline, { sourceHeadline }) {
+  return String(newHeadline || '').trim().length < Math.min(6, sourceHeadline.length * 0.3);
+}
+
+function describeLanguage(headline) {
+  return /[\u05D0-\u05EA]/.test(headline) ? 'Hebrew' : `the language of "${replaceStraightQuotes(headline.slice(0, 60))}", and not Hebrew`;
+}
+
 // Models tend to go a few characters over the limit, so ask for slightly less than what fits
 function describeLength(headline, isPost) {
   if (isPost) return 'up to 110 characters, and shorter for a very short post';
@@ -1990,9 +2015,10 @@ NOTE: The full article is not available. The text above may be only its beginnin
 
 async function summarizeBatch(articles, options, onResult) {
   const articlesText = articles.map(({ sourceHeadline, content, isPost }, i) => `=== Article id ${i + 1} ===
-Original: ${describeOriginal(sourceHeadline, isPost)}
+Original: ${replaceStraightQuotes(describeOriginal(sourceHeadline, isPost))}
 Length of "new_headline": ${describeLength(sourceHeadline, isPost)}
-Article: ${describeArticle(content)}`).join('\n\n');
+Language of "new_headline" and "article_summary": ${describeLanguage(sourceHeadline)}
+Article: ${replaceStraightQuotes(describeArticle(content))}`).join('\n\n');
 
   const prompt = `${getUserPrompt(options)}
 
@@ -2035,6 +2061,7 @@ function parseBatchResponse(text, articles) {
     if (!article || results.has(article)) return;
     try {
       const { headline, summary } = parseAIResponse(JSON.stringify(item));
+      if (isCutOff(headline, article)) return; // It will be tried again on its own
       results.set(article, { article, newHeadline: headline, summary: article.content.text ? summary : NO_SUMMARY });
     } catch (error) {}
   });
@@ -2053,9 +2080,16 @@ function getUserPrompt({ customPrompt, preferedLang }) {
     : customPrompt;
 }
 
-// The other modes are meant to be playful, so only the factual ones get these
-function getAccuracyRules({ characterMode }) {
-  if (characterMode !== 'robot' && characterMode !== 'clean') return '';
+function getAccuracyRules({ characterMode, customPrompt }) {
+  if (characterMode !== 'robot' && characterMode !== 'clean') {
+    // With several articles in one request the model tends to forget the style and just shorten the headlines
+    return `
+Rules for every "new_headline":
+- Its style is the most important thing: ${customPrompt.trim()}
+- A neutral headline that any news site could publish is a wrong answer. The style must be obvious from the headline alone.
+- Exaggerate the tone and not the facts: who did what to whom, and the numbers, must stay as they are in the article.
+`;
+  }
   const rules = [
     'It must be about the same event as its original headline, even if the article text also covers other events or places.',
     'Something that has not happened yet must be described as planned or expected ("will", "is expected to"), never as already happening or done.'
@@ -2143,13 +2177,14 @@ async function fetchContent(url) {
 async function summarizeContnet({ sourceHeadline, content, isPost }, options) {
   const systemInstructions = `
 
-Original: ${describeOriginal(sourceHeadline, isPost)}
-Article: ${describeArticle(content)}
+Original: ${replaceStraightQuotes(describeOriginal(sourceHeadline, isPost))}
+Article: ${replaceStraightQuotes(describeArticle(content))}
 
 IMPORTANT: You must return your response in this exact JSON format:
 {"new_headline": "<your rewritten headline>", "article_summary": "${getSummaryInstruction(options)}"}
 
 Length of "new_headline": ${describeLength(sourceHeadline, isPost)}.
+Language of "new_headline" and "article_summary": ${describeLanguage(sourceHeadline)}.
 ${getAccuracyRules(options)}
 Never use the " character inside the text of "new_headline" or "article_summary", because it ends the JSON string early. In Hebrew abbreviations use ״ instead (for example שב״כ or מו״מ), and for quotations use “ and ”.
 
@@ -2158,6 +2193,7 @@ Do not add any text before or after the JSON. Only return the JSON object.`;
   const { text } = await callAI(getUserPrompt(options) + systemInstructions, options);
   if (!text) throw new Error('The AI returned an empty response');
   const { headline, summary } = parseAIResponse(text);
+  if (isCutOff(headline, { sourceHeadline })) throw new Error('The AI returned only a part of the headline');
   return { newHeadline: headline, summary: content.text ? summary : NO_SUMMARY };
 }
 
@@ -2906,6 +2942,26 @@ function showModeSelectionStep(overlay, onComplete) {
     margin-bottom: 20px;
   `;
 
+  const statsRow = document.createElement('label');
+  statsRow.style.cssText = `
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 16px;
+    font-size: 12px;
+    font-weight: 400;
+    color: #666;
+    cursor: pointer;
+  `;
+  const statsCheckbox = document.createElement('input');
+  statsCheckbox.type = 'checkbox';
+  statsCheckbox.style.cssText = 'appearance: auto; position: static; opacity: 1; width: 14px; height: 14px; margin: 0; flex-shrink: 0; accent-color: #4285F4; cursor: pointer;';
+  const statsText = document.createElement('span');
+  statsText.innerHTML = 'Share anonymous usage statistics (<a href="https://github.com/tsurdan/Just-News/blob/main/privacy%20policy.md#usage-statistics" target="_blank" style="color: #4285F4; text-decoration: none;">details</a>)';
+  statsRow.appendChild(statsCheckbox);
+  statsRow.appendChild(statsText);
+
   const doneButton = document.createElement('button');
   doneButton.textContent = "Let's Go!";
   doneButton.style.cssText = `
@@ -2949,7 +3005,8 @@ function showModeSelectionStep(overlay, onComplete) {
     await chrome.storage.sync.set({
       characterMode: selectedMode,
       systemPrompt: prompts.systemPrompt,
-      customPrompt: prompts.customPrompt
+      customPrompt: prompts.customPrompt,
+      sendStats: statsCheckbox.checked
     });
     try {
       overlay.remove();
@@ -2962,6 +3019,7 @@ function showModeSelectionStep(overlay, onComplete) {
   promptBox.appendChild(subtitle);
   promptBox.appendChild(modesContainer);
   promptBox.appendChild(premiumHint);
+  promptBox.appendChild(statsRow);
   promptBox.appendChild(doneButton);
 }
 

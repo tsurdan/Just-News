@@ -7,6 +7,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#4285F4' });
   try {
     await chrome.tabs.sendMessage(tab.id, { action: 'summarizeHeadlines' });
+    countUsage({ clicks: 1 });
   } catch (error) {
     // No content script on this page (unsupported site), so nothing else will clear the badge
     chrome.action.setBadgeText({ tabId: tab.id, text: '' }).catch(() => {});
@@ -126,6 +127,77 @@ function updateDailyUsage(update) {
     return response;
   });
 }
+
+// ============= USAGE STATISTICS =============
+// Only for users who agreed to it. Totals of a whole day are sent once, without sites, headlines, keys or any user id.
+
+const STATS_URL = 'https://us.aptabase.com/api/v0/events';
+const STATS_APP_KEY = 'A-US-7434703902'; // Public by design, it can only be used to send events
+const STATS_COUNTERS = ['clicks', 'headlines', 'cached', 'errors', 'rateLimits'];
+
+// Adds to today's totals, and sends the previous totals when a new day starts
+async function countUsage(added = {}) {
+  try {
+    const settings = await chrome.storage.sync.get(['sendStats', 'characterMode', 'apiProvider', 'premium', 'autoReplaceHeadlines']);
+    if (settings.sendStats !== true) return;
+
+    const finished = await runExclusive(async () => {
+      const { usageStats } = await chrome.storage.local.get('usageStats');
+      const today = new Date().toDateString();
+      const isNewDay = usageStats?.day !== today;
+      const stats = isNewDay ? { day: today } : usageStats;
+      STATS_COUNTERS.forEach(name => {
+        stats[name] = (stats[name] || 0) + (Number(added[name]) || 0);
+      });
+      await chrome.storage.local.set({ usageStats: stats });
+      return isNewDay ? usageStats : null;
+    });
+    if (finished && STATS_COUNTERS.some(name => finished[name] > 0)) await sendUsage(finished, settings);
+  } catch (error) {
+    // Statistics must never get in the way of the extension itself
+  }
+}
+
+function sendUsage(stats, settings) {
+  const manifest = chrome.runtime.getManifest();
+  return fetch(STATS_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'App-Key': STATS_APP_KEY },
+    credentials: 'omit',
+    body: JSON.stringify([{
+      timestamp: new Date().toISOString(),
+      // Required by the service. A new random one each time, so days can't be linked to each other
+      sessionId: `${Math.floor(Date.now() / 1000)}${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`,
+      eventName: 'daily_usage',
+      systemProps: {
+        isDebug: !manifest.update_url, // Not installed from the store
+        appVersion: manifest.version,
+        sdkVersion: 'just-news@1'
+      },
+      props: {
+        clicks: stats.clicks,
+        headlines: stats.headlines,
+        cached: stats.cached,
+        errors: stats.errors,
+        rate_limits: stats.rateLimits,
+        mode: settings.characterMode || 'robot',
+        provider: settings.apiProvider || 'gemini',
+        plan: settings.premium ? 'premium' : 'free',
+        auto_mode: settings.premium && settings.autoReplaceHeadlines ? 'on' : 'off'
+      }
+    }])
+  });
+}
+
+// Sends yesterday's totals even if the extension isn't used today
+chrome.runtime.onStartup.addListener(() => countUsage());
+
+// Changing your mind also deletes what was counted and not sent yet
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'sync' && changes.sendStats && changes.sendStats.newValue !== true) {
+    runExclusive(() => chrome.storage.local.remove('usageStats'));
+  }
+});
 
 async function fetchPage(url) {
   const load = async (address) => {
@@ -378,6 +450,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     chrome.action.setBadgeText({ tabId: sender.tab.id, text: '' });
     sendResponse({ status: 'badge cleared' });
     return;
+  } else if (request.action === 'countUsage') {
+    countUsage(request.counts).then(() => sendResponse({ status: 'counted' }));
+    return true;
   } else if (request.action === 'reserveGeminiRequest') {
     reserveGeminiRequest().then(sendResponse, error => sendResponse({ error: error.message }));
     return true;

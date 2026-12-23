@@ -91,7 +91,8 @@
   let ipu = false;
 
   // Load saved settings
-  chrome.storage.sync.get(['apiProvider', 'apiKey', 'customPrompt', 'systemPrompt', 'characterMode', 'modifiedPrompts', 'premium', 'preferedLang', 'autoReplaceHeadlines'], (data) => {
+  chrome.storage.sync.get(['apiProvider', 'apiKey', 'customPrompt', 'systemPrompt', 'characterMode', 'modifiedPrompts', 'premium', 'preferedLang', 'autoReplaceHeadlines', 'sendStats'], (data) => {
+    document.getElementById('sendStats').checked = data.sendStats === true;
     ipu = !!data.premium;
     updatePremiumUI(ipu);
     if (data.preferedLang) {
@@ -258,6 +259,34 @@
     loadPromptsForMode(currentCharacterMode);
   }
 
+  // Opens a GitHub issue with the requested website already filled in
+  const requestSiteHint = document.getElementById('requestSiteHint');
+  document.getElementById('requestSiteForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const input = document.getElementById('requestSite').value.trim();
+    let host;
+    try {
+      host = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`).hostname.replace(/^www\./, '');
+    } catch (error) {}
+    if (!host || !host.includes('.')) {
+      requestSiteHint.textContent = 'Please enter a website address, like example.com';
+      return;
+    }
+
+    const isSupported = chrome.runtime.getManifest().content_scripts
+      .flatMap(script => script.matches)
+      .map(pattern => pattern.replace(/^https:\/\/(\*\.)?/, '').replace(/\/.*$/, ''))
+      .some(supported => host === supported || host.endsWith(`.${supported}`));
+    if (isSupported) {
+      requestSiteHint.textContent = `${host} is already supported. Open it and click the Just News icon.`;
+      return;
+    }
+
+    requestSiteHint.textContent = 'Opening our GitHub page...';
+    const title = encodeURIComponent(`Please support ${host}`);
+    window.open(`https://github.com/tsurdan/Just-News/issues/new?template=request_new_website.md&title=${title}`);
+  });
+
   // Custom dropdown functionality
   selectSelected.addEventListener('click', () => {
     selectItems.classList.toggle('select-hide');
@@ -377,7 +406,8 @@
       characterMode: currentCharacterMode,
       modifiedPrompts: modifiedPrompts,
       preferedLang: preferedLang.value,
-      autoReplaceHeadlines: autoReplaceCheckbox ? autoReplaceCheckbox.checked : false
+      autoReplaceHeadlines: autoReplaceCheckbox ? autoReplaceCheckbox.checked : false,
+      sendStats: document.getElementById('sendStats').checked
     }, () => {
       status.textContent = 'Saved!';
       status.style.color = '#4285F4';
@@ -403,6 +433,7 @@
           if (wasPremium) {
             chrome.storage.sync.set({ premium: true });
           }
+          document.getElementById('sendStats').checked = false;
           apiProvider.value = 'gemini';
           selectSelected.textContent = 'Gemini';
           document.querySelectorAll('.select-items div').forEach(div => {

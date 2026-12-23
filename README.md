@@ -41,6 +41,7 @@
 - Multiple rewriting modes (Cynic, Optimist, Conspirator)
 - Custom prompt modes
 - Summarization on hover
+- Auto mode: headlines are replaced by themselves as you scroll
 
 ---
 
@@ -48,7 +49,8 @@
 
 Just News is designed with privacy in mind:
 
-- No tracking
+- No tracking of the sites you visit or what you read
+- Anonymous usage statistics are off unless you choose to share them
 - No ads
 - No personal data collection
 - Article content is sent only to selected LLM API for headline rewriting
@@ -72,7 +74,8 @@ For more details check the `privacy policy.md` file
 ## 🤝 Contributing
 
 Want to improve or extend the extension? Contributions are welcome!
-You can find bugs or feature suggestions in the repo issues
+You can find bugs or feature suggestions in the repo issues.
+Missing a website? [Request it here](https://github.com/tsurdan/Just-News/issues/new?template=request_new_website.md), or from the extension's options page.
 
 1. Fork this repository
 2. Create a new branch: `git checkout -b feature/my-feature`

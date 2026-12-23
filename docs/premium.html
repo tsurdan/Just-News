@@ -1,357 +1,304 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" type="image/png" href="./icon16.png">
   <title>Just News - Premium Features</title>
   <style>
+    * { box-sizing: border-box; }
+
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-      background: #4285F4;
+      background: linear-gradient(160deg, #e8f1fe 0%, #e6f4f1 45%, #ece6fb 100%);
       margin: 0;
-      padding: 20px;
+      padding: 40px 20px;
       min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
+      color: #333;
+      line-height: 1.5;
     }
 
-    .container {
-      background: #ffffff;
-      border-radius: 12px;
-      box-shadow: 0 8px 32px rgba(66, 133, 244, 0.3);
-      padding: 24px;
-      max-width: 800px;
-      width: 90%;
-      box-sizing: border-box;
+    main {
+      max-width: 1000px;
+      margin: 0 auto;
     }
 
-    h1 {
-      margin: 0 0 16px 0;
-      font-size: 1.6em;
-      color: #4285F4;
-      text-align: center;
-      font-weight: 600;
-      letter-spacing: -0.3px;
+    h1, h2, h3, p { margin: 0; }
+
+    .hero { text-align: center; }
+
+    .hero h1 {
+      font-size: 2.3em;
+      line-height: 1.2;
+      letter-spacing: -0.5px;
+      color: #124a63;
     }
 
-    .plans-container {
+    .hero p {
+      margin: 10px auto 0;
+      max-width: 560px;
+      font-size: 1.1em;
+      color: #52636e;
+    }
+
+    .plans {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-      margin-top: 12px;
+      gap: 20px;
+      max-width: 800px;
+      margin: 32px auto 0;
     }
 
-    .plan-box {
-      padding: 20px;
-      border-radius: 12px;
+    .plan {
       display: flex;
       flex-direction: column;
-      height: 360px;
-      width: 100%;
-      box-sizing: border-box;
-    }
-
-    /* Basic Plan Styling */
-    .basic-plan {
+      padding: 26px;
+      border-radius: 16px;
       background: white;
-      border: 2px solid #4285F4;
-      box-shadow: 0 4px 15px rgba(0, 0, 0, 0.1);
-      position: relative;
-      z-index: 1;
+      border: 2px solid #d5e3fb;
     }
 
-    /* Premium Plan Styling */
-    .premium-plan {
-      position: relative;
-      background: transparent;
-      padding: 3px;
-      box-shadow: 0 8px 32px rgba(98, 0, 238, 0.3);
-      transform: scale(1.02);
-      z-index: 2;
-      width: 100%;
-      box-sizing: border-box;
-      height: 360px;
-      border-radius: 12px;
-      overflow: hidden;
+    .plan.premium {
+      border: 3px solid transparent;
+      background:
+        linear-gradient(white, white) padding-box,
+        linear-gradient(135deg, #8A2BE2, #58CC02, #6200EE) border-box;
+      box-shadow: 0 12px 36px rgba(98, 0, 238, 0.18);
     }
 
-    .premium-plan::before {
-      content: '';
-      position: absolute;
-      inset: 0;
-      border-radius: 12px;
-      padding: 3px;
-      background: linear-gradient(135deg, 
-        #8A2BE2 0%,
-        #58CC02 25%,
-        #6200EE 50%,
-        #58CC02 75%,
-        #8A2BE2 100%
-      );
-      background-size: 300% 300%;
-      animation: gradient-shift 8s linear infinite;
-      -webkit-mask: 
-        linear-gradient(#fff 0 0) content-box,
-        linear-gradient(#fff 0 0);
-      mask: 
-        linear-gradient(#fff 0 0) content-box,
-        linear-gradient(#fff 0 0);
-      -webkit-mask-composite: xor;
-      mask-composite: exclude;
-      z-index: 1;
-    }
-
-    .premium-content {
-      background: white;
-      border-radius: 10px;
-      padding: 20px;
-      height: 100%;
-      width: 100%;
-      position: relative;
-      overflow: hidden;
-      box-shadow: inset 0 0 20px rgba(98, 0, 238, 0.1);
-      box-sizing: border-box;
+    .plan-head {
       display: flex;
-      flex-direction: column;
-      z-index: 2;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 16px;
     }
 
-    /* Magic sparkle effect */
-    .premium-plan::after {
-      content: '';
-      position: absolute;
-      top: -50%;
-      left: -50%;
-      width: 200%;
-      height: 200%;
-      background: radial-gradient(
-        circle at center,
-        rgba(255, 255, 255, 0.1) 0%,
-        rgba(255, 255, 255, 0.05) 20%,
-        transparent 60%
-      );
-      animation: rotate 10s linear infinite;
-      pointer-events: none;
-    }
+    .plan h2 { font-size: 1.35em; }
+    .plan.premium h2 { color: #6200EE; }
 
-    .plan-title {
-      font-size: 1.3em;
-      font-weight: 700;
-      margin-bottom: 12px;
-      color: #333;
-      position: relative;
-    }
+    .price { font-size: 1.5em; font-weight: 800; }
+    .price small { font-size: 0.6em; font-weight: 600; color: #777; }
 
-    .premium-plan .plan-title {
-      background: linear-gradient(135deg, #6200EE, #8A2BE2);
-      -webkit-background-clip: text;
-      background-clip: text;
-      -webkit-text-fill-color: transparent;
-      font-size: 1.4em;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-
-    .price-tag {
-      position: absolute;
-      top: 20px;
-      right: -10px;
-      background: linear-gradient(135deg, #6200EE, #8A2BE2);
-      color: white;
-      padding: 6px 12px;
-      font-weight: 700;
-      box-shadow: 0 4px 15px rgba(98, 0, 238, 0.2);
-      font-size: 0.95em;
-      z-index: 3;
-      letter-spacing: 0.5px;
-      border-radius: 4px;
-      display: flex;
-      align-items: center;
-      gap: 2px;
-    }
-
-    .price-tag::before {
-      content: '';
-      position: absolute;
-      top: 100%;
-      right: 0;
-      border-top: 8px solid #4a00b7;
-      border-right: 10px solid transparent;
-      filter: brightness(0.8);
-    }
-
-    .price-tag .amount {
-      font-size: 1.2em;
-      font-weight: 800;
-    }
-
-    .price-tag .period {
-      font-size: 0.85em;
-      opacity: 0.9;
-      font-weight: 600;
-    }
-
-    .feature-list {
+    .features {
       list-style: none;
+      margin: 0 0 24px;
       padding: 0;
-      margin: 0;
-      flex: 1 0 auto;
     }
 
-    .feature-list li {
-      margin-bottom: 8px;
-      padding-left: 24px;
+    .features li {
       position: relative;
-      color: #555;
-      line-height: 1.3;
-      font-size: 0.95em;
+      padding-left: 26px;
+      margin-bottom: 10px;
+      color: #4a4a4a;
     }
 
-    .feature-list li::before {
+    .features li::before {
       content: '✓';
       position: absolute;
       left: 0;
-      color: #4285F4;
-      font-weight: bold;
-    }
-
-    .premium-plan .feature-list li::before {
-      color: #6200EE;
-    }
-
-    .upgrade-button {
-      display: block;
-      position: relative;
-      text-decoration: none;
-      padding: 2px;
-      border-radius: 30px;
       font-weight: 700;
-      text-align: center;
-      margin-top: auto;
-      cursor: pointer;
-      font-size: 0.95em;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      background: #6200EE;
-      box-shadow: 0 4px 20px rgba(98, 0, 238, 0.3);
-      transition: all 0.3s ease;
-      align-self: center;
-      width: fit-content;
-      overflow: hidden;
+      color: #4285F4;
     }
-    
-    .upgrade-button::before {
+
+    .premium .features li::before { color: #6200EE; }
+
+    .button {
+      display: block;
+      margin-top: auto;
+      padding: 13px 24px;
+      border-radius: 30px;
+      text-align: center;
+      text-decoration: none;
+      font-weight: 700;
+      color: white;
+      background: linear-gradient(135deg, #6200EE, #8A2BE2);
+      box-shadow: 0 4px 18px rgba(98, 0, 238, 0.3);
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .button:hover, .button:focus-visible {
+      transform: translateY(-2px);
+      box-shadow: 0 8px 24px rgba(98, 0, 238, 0.4);
+    }
+
+    .current {
+      margin-top: auto;
+      padding: 13px;
+      text-align: center;
+      font-weight: 600;
+      color: #4285F4;
+    }
+
+    .section-title {
+      margin: 60px 0 24px;
+      text-align: center;
+      font-size: 1.7em;
+      color: #124a63;
+    }
+
+    .shots {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 20px;
+    }
+
+    .shot {
+      margin: 0;
+      overflow: hidden;
+      border-radius: 16px;
+      background: white;
+      box-shadow: 0 6px 24px rgba(18, 74, 99, 0.12);
+    }
+
+    .shot img { display: block; width: 100%; height: auto; }
+    .shot figcaption { padding: 18px 22px 22px; }
+    .shot h3 { margin-bottom: 4px; color: #124a63; }
+    .shot p { color: #5b6b75; }
+
+    .modes {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+      margin-top: 20px;
+    }
+
+    .card {
+      padding: 22px 16px;
+      border-radius: 16px;
+      background: white;
+      text-align: center;
+      box-shadow: 0 4px 16px rgba(18, 74, 99, 0.08);
+    }
+
+    .card img { width: 56px; height: 56px; }
+    .card h3 { margin: 8px 0 2px; font-size: 1.05em; }
+    .card p { font-size: 0.92em; color: #5b6b75; }
+
+    .auto {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      margin-top: 20px;
+      padding: 24px 28px;
+      border-radius: 16px;
+      background: white;
+      box-shadow: 0 6px 24px rgba(18, 74, 99, 0.12);
+    }
+
+    .auto h3 { color: #124a63; }
+    .auto p { color: #5b6b75; }
+
+    .switch {
+      flex-shrink: 0;
+      width: 64px;
+      height: 36px;
+      border-radius: 18px;
+      background: #58CC02;
+      position: relative;
+    }
+
+    .switch::after {
       content: '';
       position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      background: linear-gradient(135deg, 
-        #8A2BE2 0%,
-        #58CC02 25%,
-        #6200EE 50%,
-        #58CC02 75%,
-        #8A2BE2 100%
-      );
-      background-size: 300% 300%;
-      animation: gradient-shift 8s linear infinite;
-      z-index: 1;
-    }
-
-    .upgrade-button span {
-      display: block;
-      background: transparent;
-      padding: 10px 24px;
-      border-radius: 28px;
-      color: white;
-      transition: all 0.3s ease;
-      position: relative;
-      z-index: 2;
-    }
-
-    .upgrade-button:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 6px 25px rgba(98, 0, 238, 0.4);
-    }
-
-    .upgrade-button:hover span {
+      top: 4px;
+      right: 4px;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
       background: white;
-      color: #6200EE;
     }
 
-    @keyframes gradient-shift {
-      0% { background-position: 0% 50% }
-      50% { background-position: 100% 50% }
-      100% { background-position: 0% 50% }
-    }
-
-    @keyframes rotate {
-      0% { transform: rotate(0deg) }
-      100% { transform: rotate(360deg) }
-    }
+    .bottom { margin: 44px 0 10px; text-align: center; }
+    .bottom .button { display: inline-block; padding: 14px 40px; }
 
     @media (max-width: 768px) {
-      .plans-container {
-        grid-template-columns: 1fr;
-      }
-      
-      .container {
-        padding: 20px;
-      }
-      
-      h1 {
-        font-size: 1.5em;
-        margin-bottom: 16px;
-      }
+      body { padding: 28px 14px; }
+      .hero h1 { font-size: 1.8em; }
+      .plans, .shots { grid-template-columns: 1fr; }
+      .plan.premium { order: -1; }
+      .modes { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .button { transition: none; }
     }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>Choose Your Plan</h1>
-    <div class="plans-container">
-      <!-- Basic Plan -->
-      <div class="plan-box basic-plan">
-        <h2 class="plan-title">Basic Plan</h2>
-        <ul class="feature-list">
-          <li>Informative Headline Rewriting</li>
-          <li>Limited To 30 Headlines Per Day</li>
-          <li>Single Robotic-Style Rewriting</li>
-        </ul>
-        <div style="color: #4285F4; font-weight: 600; margin-top: 20px; text-align: center;">
-          Limited Usage
+  <main>
+    <header class="hero">
+      <h1>Get more out of Just News</h1>
+      <p>Clear headlines without clicking, without a daily limit, and in the style you like.</p>
+    </header>
+
+    <section class="plans" aria-label="Plans">
+      <div class="plan">
+        <div class="plan-head">
+          <h2>Basic</h2>
+          <span class="price">Free</span>
         </div>
+        <ul class="features">
+          <li>Informative headlines instead of clickbait</li>
+          <li>Works on news sites, X and Facebook</li>
+          <li>Robot and Clean modes</li>
+          <li>Up to 30 headlines a day</li>
+        </ul>
+        <div class="current">Included with the extension</div>
       </div>
 
-      <!-- Premium Plan -->
-      <div class="plan-box premium-plan">
-        <div class="price-tag">
-          <span class="amount">$3</span>
-          <span class="period">/M</span>
+      <div class="plan premium">
+        <div class="plan-head">
+          <h2>Premium</h2>
+          <span class="price">$3<small> / month</small></span>
         </div>
-        <div class="premium-content">
-          <h2 class="plan-title">Premium Plan</h2>
-          <ul class="feature-list">
-            <li>No Daily Limit</li>
-            <li>Multiple Character Modes
-              <ul style="list-style: none; margin: 4px 0 0 16px; font-size: 0.85em; color: #666;">
-                <li style="margin-bottom: 3px;">• Cynic Analysis</li>
-                <li style="margin-bottom: 3px;">• Optimistic View</li>
-                <li style="margin-bottom: 3px;">• Conspirator Perspective</li>
-              </ul>
-            </li>
-            <li>Article Summary Hover-Previews</li>
-            <li>Fully Customizable Rewriting Style</li>
-            <li>Automatic Headline Rewriting</li>
-          </ul>
-          <a href="https://checkout.freemius.com/product/45596/plan/80305/" class="upgrade-button">
-            <span>Upgrade to Premium</span>
-          </a>
-        </div>
+        <ul class="features">
+          <li><strong>No daily limit</strong></li>
+          <li><strong>Auto mode:</strong> headlines change by themselves as you scroll</li>
+          <li><strong>Summary on hover:</strong> the article in a few sentences</li>
+          <li><strong>More modes:</strong> Cynic, Optimist and Conspirator</li>
+          <li><strong>Custom mode:</strong> write your own instructions</li>
+        </ul>
+        <a href="https://checkout.freemius.com/product/45596/plan/80305/" class="button">Upgrade to Premium</a>
       </div>
+    </section>
+
+    <h2 class="section-title">What you get with Premium</h2>
+
+    <section class="shots">
+      <figure class="shot">
+        <img src="./images/premium-hover.webp" width="1400" height="874" alt="Hovering over a headline on a news site shows a short summary of its article">
+        <figcaption>
+          <h3>Read the summary, skip the click</h3>
+          <p>Hover over any new headline to see what the article says.</p>
+        </figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="./images/premium-modes.webp" width="1400" height="874" alt="The Just News settings page with the Robot, Cynic, Optimist, Conspirator and Custom modes">
+        <figcaption>
+          <h3>Choose your own rewriting mode</h3>
+          <p>Switch modes in the settings whenever you like.</p>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="modes" aria-label="Premium modes">
+      <div class="card"><img src="./images/cynic.png" alt=""><h3>Cynic</h3><p>Sharp, sarcastic and sugar-free</p></div>
+      <div class="card"><img src="./images/optimist.png" alt=""><h3>Optimist</h3><p>Finds the good side of everything</p></div>
+      <div class="card"><img src="./images/conspirator.png" alt=""><h3>Conspirator</h3><p>Asks what the article wants you to feel</p></div>
+      <div class="card"><img src="./images/custom.png" alt=""><h3>Custom</h3><p>Your instructions, your style</p></div>
+    </section>
+
+    <section class="auto">
+      <div class="switch" aria-hidden="true"></div>
+      <div>
+        <h3>Auto mode</h3>
+        <p>Turn it on once in the settings, and headlines are rewritten as you open a site and scroll. No clicking on the icon.</p>
+      </div>
+    </section>
+
+    <div class="bottom">
+      <a href="https://checkout.freemius.com/product/45596/plan/80305/" class="button">Upgrade to Premium</a>
     </div>
-  </div>
+  </main>
 </body>
 </html>

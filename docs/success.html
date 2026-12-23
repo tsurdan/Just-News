@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" type="image/png" href="./icon16.png">
   <title>Just News Premium Success</title>
   <style>
@@ -74,9 +75,9 @@
       border-radius: 20px;
       box-shadow: 0 20px 60px rgba(0, 0, 0, 0.15), 0 8px 32px rgba(102, 126, 234, 0.2);
       padding: 40px;
-      min-width: 480px;
+      box-sizing: border-box;
       max-width: 650px;
-      width: 85vw;
+      width: 100%;
       text-align: center;
       position: relative;
       z-index: 2;
@@ -106,6 +107,7 @@
       align-items: center;
       justify-content: center;
       color: white;
+      -webkit-text-fill-color: white;
       font-size: 28px;
       font-weight: bold;
       box-shadow: 0 4px 20px rgba(76, 175, 80, 0.3);
@@ -125,10 +127,19 @@
       border-radius: 15px;
       padding: 20px;
       margin: 20px 0;
-      font-size: 1.2em;
-      font-weight: 600;
+      font-size: 1.05em;
+      line-height: 1.5;
+      text-align: left;
       color: #4a5568;
-      animation: fadeInUp 0.8s ease-out 0.4s both, pulse 2s ease-in-out infinite;
+      animation: fadeInUp 0.8s ease-out 0.4s both;
+    }
+    .features-highlight ul {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .features-highlight li {
+      padding: 5px 0;
     }
     .open-extension-btn {
       background: linear-gradient(135deg, #4285F4, #1a73e8);
@@ -211,7 +222,12 @@
       Just News Premium Unlocked!
     </h1>
     <div class="features-highlight">
-      No daily limits, multiple modes, and summarization on hover
+      <ul>
+        <li>♾️ <strong>No daily limit</strong></li>
+        <li>⚡ <strong>Auto mode:</strong> headlines change by themselves as you scroll</li>
+        <li>💬 <strong>Summary on hover:</strong> see what the article says without opening it</li>
+        <li>🎭 <strong>All modes:</strong> Cynic, Optimist, Conspirator and your own Custom mode</li>
+      </ul>
     </div>
     <p>To open the options page:</p>
     <div class="instructions">
@@ -219,7 +235,7 @@
       <div class="instruction-step">Select 'Options' from the menu</div>
     </div>
     <div class="timer-container">
-      <div class="redirect-text">You will be forwarded to the options page in:</div>
+      <div class="redirect-text">The options page will open by itself in:</div>
       <div id="timer">10 seconds</div>
     </div>
     <style>
@@ -286,7 +302,7 @@
         if (seconds > 0) {
           timerEl.textContent = `${seconds} second${seconds === 1 ? '' : 's'}`;
         } else {
-          timerEl.textContent = 'Redirecting...';
+          timerEl.textContent = 'Opening...';
           clearInterval(interval);
           
           // Add a smooth transition effect before redirect

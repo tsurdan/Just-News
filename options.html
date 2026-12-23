@@ -519,6 +519,81 @@
       white-space: nowrap;
     }
 
+    /* Advanced Section */
+    .advanced {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid #eee;
+    }
+
+    .advanced summary {
+      width: fit-content;
+      margin-bottom: 10px;
+      font-size: 0.85em;
+      font-weight: 600;
+      color: #777;
+      cursor: pointer;
+    }
+
+    .advanced summary:hover {
+      color: #4285F4;
+    }
+
+    .advanced label {
+      font-weight: 500;
+      color: #555;
+    }
+
+    .advanced a {
+      font-size: 0.8em;
+      color: #4285F4;
+    }
+
+    .advanced select,
+    .advanced input[type="text"] {
+      border-color: #d5dbe3;
+    }
+
+    .advanced button {
+      background: #fff;
+      color: #4285F4;
+      border: 1px solid #d5dbe3;
+      padding: 7px 14px;
+      font-size: 0.85em;
+    }
+
+    .advanced button:hover {
+      border-color: #4285F4;
+      transform: none;
+      box-shadow: none;
+    }
+
+    /* Request a Website */
+    .request-site {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 4px;
+    }
+
+    .request-site label {
+      margin: 0;
+      white-space: nowrap;
+    }
+
+    .request-site input {
+      flex: 1;
+      min-width: 0;
+      margin: 0;
+    }
+
+    .request-site-hint {
+      min-height: 1.3em;
+      margin: 0;
+      font-size: 0.75em;
+      color: #888;
+    }
+
     /* Buttons */
     .btn-row {
       display: flex;
@@ -744,6 +819,9 @@
       <input type="checkbox" id="autoReplaceHeadlines">
     </div>
 
+    <details class="advanced">
+    <summary>Advanced</summary>
+
     <!-- Language Selector -->
     <div class="language-selector">
       <label for="preferedLang">Output Language:</label>
@@ -758,6 +836,22 @@
         <option value="japanese">Japanese</option>
       </select>
     </div>
+
+    <!-- Usage Statistics -->
+    <div class="auto-replace-section">
+      <label for="sendStats">Share anonymous usage statistics</label>
+      <input type="checkbox" id="sendStats">
+      <a href="https://github.com/tsurdan/Just-News/blob/main/privacy%20policy.md#usage-statistics" target="_blank">details</a>
+    </div>
+
+    <!-- Request a Website -->
+    <form class="request-site" id="requestSiteForm">
+      <label for="requestSite">Missing a website?</label>
+      <input type="text" id="requestSite" placeholder="example.com" autocomplete="off" maxlength="200">
+      <button type="submit">Request</button>
+    </form>
+    <p class="request-site-hint" id="requestSiteHint">Opens our GitHub page (free account needed)</p>
+    </details>
 
     <!-- Action Buttons -->
     <div class="btn-row">
