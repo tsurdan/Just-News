@@ -32,6 +32,7 @@
 ### Free Version
 - Clean, informative, non-clickbait headlines
 - Multi-language support  
+- Works on X and Facebook: adds a box with a clear headline and a short summary above every post, including the news article it links to
 - Lightweight and fast
 - Daily usage limit
 

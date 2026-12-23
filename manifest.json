@@ -13,7 +13,28 @@
     "https://api.openai.com/*",
     "https://api.anthropic.com/*",
     "https://generativelanguage.googleapis.com/*",
-    "https://tsurdan.github.io/*"
+    "https://tsurdan.github.io/*",
+    "https://t.co/*",
+    "https://bit.ly/*",
+    "https://trib.al/*",
+    "https://dlvr.it/*",
+    "https://bbc.in/*",
+    "https://cnn.it/*",
+    "https://nyti.ms/*",
+    "https://wapo.st/*",
+    "https://reut.rs/*",
+    "https://fxn.ws/*",
+    "https://n12.pro/*",
+    "https://politi.co/*",
+    "https://nbcnews.to/*",
+    "https://cnb.cx/*",
+    "https://usat.ly/*",
+    "https://abcn.ws/*",
+    "https://econ.st/*",
+    "https://bloom.bg/*",
+    "https://aje.io/*",
+    "https://ow.ly/*",
+    "https://buff.ly/*"
   ],
   "externally_connectable": {
     "matches": [
@@ -211,6 +232,15 @@
         "https://*.tnp.sg/*",
         "https://*.zaobao.com.sg/*",
         "https://*.theonlinecitizen.com/*"
+      ],
+      "js": [
+        "content.js"
+      ]
+    },
+    {
+      "matches": [
+        "https://x.com/*",
+        "https://*.facebook.com/*"
       ],
       "js": [
         "content.js"

@@ -24,7 +24,8 @@ Saved only on your device:
 ## Third-Party API
 As mentioned, the extension interacts with a third-party API to generate informative headlines. The default LLM API is Google Gemini, but if selected it can instead make requests to Groq, OpenAI (ChatGPT), or Claude. When you click on the extension, it identifies headlines on a news website, extracts the content of the articles, and sends this content to the selected LLM API to generate new headlines. The data sent to the API includes:
 - The original headline
-- The content of the article
+- The content of the article. If you are logged in to the news site, this can include text that only subscribers can see
+- On X and Facebook: the text of the posts on your screen and right below it, any post they quote, and the news articles they link to, so they can be summarized. This happens when you click the extension icon, and also while you scroll if you turned on automatic replacement. It can include posts that were shared only with you or with a group. Names of the authors are not added, and private messages are never read
 
 No personal information is sent to the API. However, the request headers may include your IP address and user agent string, which are standard for HTTP requests, and this is not something that extensions have control over. If this is a concern, consider using a VPN to mask your IP address.
 

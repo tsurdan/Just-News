@@ -17,6 +17,8 @@ const dl = 5 * 6;
 // Gemini's free tier allows 15 requests per minute; stay a bit below it
 const GEMINI_REQUESTS_PER_MINUTE = 12;
 const DEFAULT_RATE_LIMIT_SECONDS = 20;
+const OVERLOAD_STATUSES = [500, 502, 503, 504, 529]; // Temporary provider problems, worth trying again
+const ARTICLE_TIMEOUT_MS = 10 * 1000;
 
 // Storage updates run one at a time, otherwise parallel calls read the same value and overwrite each other
 let storageQueue = Promise.resolve();
@@ -65,18 +67,21 @@ function parseRateLimit(response, data) {
 }
 
 // Reads a streamed Gemini answer, calling onText with everything written so far each time an item may be complete.
-// Returns the same shape as a regular Gemini response.
+// Returns the same shape as a regular Gemini response, plus incomplete: true if the answer was cut off by an error.
 async function readGeminiStream(response, onText) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let text = '';
+  let incomplete = false;
 
   const readLine = (line) => {
     if (!line.startsWith('data:')) return;
     const chunk = JSON.parse(line.slice(5));
     if (chunk.error) {
-      throw new Error(chunk.error.message || 'Error fetching summary');
+      throw OVERLOAD_STATUSES.includes(chunk.error.code)
+        ? overloadedError(chunk.error.message)
+        : new Error(chunk.error.message || 'Error fetching summary');
     }
     const parts = chunk.candidates?.[0]?.content?.parts || [];
     const added = parts.filter(part => !part.thought).map(part => part.text || '').join('');
@@ -97,8 +102,15 @@ async function readGeminiStream(response, onText) {
   } catch (error) {
     // If the connection breaks in the middle, what already arrived is still usable
     if (!text) throw error;
+    incomplete = true;
   }
-  return { candidates: [{ content: { parts: [{ text }] } }] };
+  return { candidates: [{ content: { parts: [{ text }] } }], incomplete };
+}
+
+function overloadedError(message) {
+  const error = new Error(message || 'The AI service is overloaded');
+  error.overloaded = true;
+  return error;
 }
 
 function updateDailyUsage(update) {
@@ -115,12 +127,22 @@ function updateDailyUsage(update) {
   });
 }
 
+async function fetchPage(url) {
+  const load = async (address) => {
+    const response = await fetch(address, { signal: AbortSignal.timeout(ARTICLE_TIMEOUT_MS) });
+    return { ok: response.ok, status: response.status, html: await response.text() };
+  };
+  const page = await load(url);
+  // X's short links redirect from inside the page, which fetch doesn't follow
+  const target = new URL(url).hostname === 't.co' && page.html.match(/URL=(https?:\/\/[^"'>]+)/i)?.[1];
+  return target ? load(target.replace(/&amp;/g, '&')) : page;
+}
+
 // Listen for messages from the content script
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'fetchContent') {
-    fetch(request.url)
-      .then(response => response.text())
-      .then(html => {
+    fetchPage(request.url)
+      .then(({ ok, status, html }) => {
         if (html.includes("Please enable JS and disable any ad blocker")) {
           // Fallback to injecting script if direct fetch fails
           chrome.scripting.executeScript(
@@ -159,6 +181,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               }
             }
           );
+        } else if (!ok) {
+          // The body is an error page, not the article
+          sendResponse({ error: `HTTP ${status}` });
         } else {
           sendResponse({ html: html });
         }
@@ -210,11 +235,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       // Enforces the {new_headline, article_summary} shape at the API level instead of relying on prompt wording alone.
       // Field descriptions matter here: without them the model can emit a raw " for text like שב"כ,
       // which the JSON grammar reads as end-of-string and silently truncates the value.
+      const noQuotes = 'Never use the " character in the text, because it ends the string early: use ״ in Hebrew abbreviations and “ ” for quotations.';
       const headlineSchema = {
         type: "OBJECT",
         properties: {
-          new_headline: { type: "STRING", description: "The rewritten headline. Escape any literal quotation marks in the text as \\\" so they don't end the string early." },
-          article_summary: { type: "STRING", description: "The article summary. Escape any literal quotation marks in the text as \\\" so they don't end the string early." }
+          new_headline: { type: "STRING", description: `The rewritten headline. ${noQuotes}` },
+          article_summary: { type: "STRING", description: `The article summary. ${noQuotes}` }
         },
         required: ["new_headline", "article_summary"]
       };
@@ -318,6 +344,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           if (isInvalidKey) {
             throw new Error('Invalid API key');
           }
+          if (OVERLOAD_STATUSES.includes(response.status)) {
+            throw overloadedError(errMsg);
+          }
           throw new Error(errMsg || 'Error fetching summary');
         }
         return data;
@@ -332,10 +361,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           summary = data.choices?.[0]?.message?.content || "";
         }
         // Don't clean the JSON - let content script parse it
-        sendResponse({ summary: summary });
+        sendResponse({ summary: summary, incomplete: !!data.incomplete });
       })
       .catch(error => {
-        sendResponse({ error: error.message, retryable: !!error.retryable });
+        sendResponse({ error: error.message, retryable: !!error.retryable, overloaded: !!error.overloaded });
       });
     return true; // Will respond asynchronously
   } else if (request.action === 'checkPremium') {

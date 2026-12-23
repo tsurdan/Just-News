@@ -2,7 +2,7 @@
 const CACHE_PREFIX = 'justnews_cache_';
 const CACHE_TTL_DAYS = 1; // Cache expires after 1 day
 const MAX_CACHE_ENTRIES = 500; // Limit cache size to prevent storage bloat
-const CACHE_VERSION = 'v1'; // Increment to invalidate old cache format
+const CACHE_VERSION = 'v2'; // Increment to invalidate old cache format
 const MAX_CACHE_ENTRY_SIZE = 3000; // Max bytes per cache entry
 
 const DEFAULT_PROVIDER = 'gemini';
@@ -12,7 +12,13 @@ const MAX_CONCURRENT_REQUESTS = 4;
 // Batching keeps the request count low, and the article length cap keeps full batches within the token limit.
 const GEMINI_BATCH_SIZE = 5; // Headlines per request
 const MAX_ARTICLE_LENGTH = 6000; // Characters sent per article
+const MIN_ARTICLE_LENGTH = 250; // Shorter text is usually a news flash, an ad or a login message, not a full article
+const MIN_PAID_ARTICLE_LENGTH = 1200; // Less than this from a paid article is only its preview
+const ARTICLE_TIMEOUT_MS = 10 * 1000;
 const MAX_RATE_LIMIT_WAIT_MS = 65 * 1000; // Google's per-minute limits clear within this time
+const OVERLOAD_RETRY_DELAYS_MS = [1500, 4000];
+const OVERLOAD_AUTO_RETRY_SECONDS = 30;
+const NO_SUMMARY = 'Summary not available';
 
 let premium = false; // Track premium status
 let isInitialized = false;
@@ -21,7 +27,9 @@ let ipu = false;
 let autoReplaceHeadlines = false; // Default: disabled
 let lastScrollY = 0;
 let scrollProcessingTimeout = null;
+const elementsWithTooltip = new WeakSet();
 const headlinesInProgress = new WeakSet(); // Keeps overlapping runs from paying twice for the same headline
+let outstandingSlots = null; // Daily slots reserved by this page that haven't produced a headline yet
 let rateLimitedUntil = 0;
 let autoRetryTimeout = null;
 const RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
@@ -151,55 +159,75 @@ async function cleanupCacheIfNeeded() {
 
 // ============= END CACHE UTILITIES =============
 
-// Detect if we're on an article page
-function isArticlePage() {
-  // Check URL patterns that indicate article pages
-  const url = window.location.href;
-  const path = window.location.pathname;
-  
-  // Exclude known homepage patterns
-  if (path === '/' || path === '' || path === '/index.html') return false;
-  
-  // Check for article-specific meta tags
-  const ogType = document.querySelector('meta[property="og:type"]');
-  if (ogType && ogType.content === 'article') return true;
-  
-  // Check for article schema
-  const articleSchema = document.querySelector('[itemtype*="Article"], [itemtype*="NewsArticle"], [itemtype*="BlogPosting"]');
-  if (articleSchema) return true;
-  
-  // Check for article-specific containers
-  const articleContainer = document.querySelector('article.post, article.entry, article[role="article"], .article-body, .story-body, .post-content, .entry-content');
-  if (articleContainer) {
-    // Make sure it has substantial content (not just a card/teaser)
-    const text = articleContainer.textContent.trim();
-    if (text.length > 1000) return true;
+// What the page says it is in its structured data. Only looks at the page's own entries, because section pages
+// often describe each of the articles they link to as well.
+function readPageTypes() {
+  const articles = new Set();
+  let isListing = false;
+  const visit = (value) => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const types = [].concat(value['@type'] || []).map(String);
+    if (types.some(type => /^(CollectionPage|SearchResultsPage|ItemList)$/.test(type))) {
+      isListing = true;
+      return;
+    }
+    if (types.some(type => /(Article|BlogPosting)$/.test(type))) articles.add(String(value.headline || value.url || ''));
+    visit(value['@graph']);
+    visit(value.mainEntity);
+  };
+  document.querySelectorAll('script[type="application/ld+json"]').forEach(script => {
+    try {
+      visit(JSON.parse(script.textContent));
+    } catch (error) {
+      // Some sites publish invalid JSON, but the first type in it is still the page's own
+      visit({ '@type': script.textContent.match(/"@type"\s*:\s*"(\w+)"/)?.[1] });
+    }
+  });
+  return { isListing, isSingleArticle: articles.size === 1 };
+}
+
+// An article has several paragraphs in a row below its title, while the teasers of a section page are each in their own card
+function hasParagraphsInARow(title) {
+  const textByParent = new Map();
+  for (const block of document.querySelectorAll('p, div')) {
+    if (!(title.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+    if (block.querySelector('p, div, h1, h2, h3, h4, ul')) continue;
+    if (block.closest('a, nav, header, footer, aside, form, button, [role="dialog"]') || block.querySelector('a[href] img')) continue;
+    const length = block.textContent.trim().length;
+    if (length < 50 || !isShown(block)) continue;
+    const row = textByParent.get(block.parentElement) || { count: 0, length: 0 };
+    row.count++;
+    row.length += length;
+    if (row.count >= 3 && row.length >= 500) return true;
+    textByParent.set(block.parentElement, row);
   }
-  
-  // Fallback heuristic: exactly one h1 + many paragraphs with substantial text
-  const h1Tags = document.querySelectorAll('h1');
-  const paragraphs = document.querySelectorAll('article p, [role="article"] p, .article-content p, .post-content p, .entry-content p, .story-body p');
-  
-  if (h1Tags.length !== 1) return false;
-  if (paragraphs.length < 5) return false;
-  
-  const paragraphText = Array.from(paragraphs)
-    .map(p => p.textContent.trim())
-    .join(' ');
-  
-  if (paragraphText.length < 1500) return false;
-  
-  // Check that there aren't too many links (homepage indicator)
-  const links = document.querySelectorAll('a[href]');
-  const h2s = document.querySelectorAll('h2, h3');
-  // Homepages typically have many headline links relative to content
-  if (h2s.length > 10 && links.length > 50) return false;
-  
-  return true;
+  return false;
+}
+
+// Detect if we're on an article page, and not on a homepage or a section page that lists articles
+function isArticlePage() {
+  const path = window.location.pathname;
+  if (path === '/' || path === '' || path === '/index.html') return false;
+
+  const { isListing, isSingleArticle } = readPageTypes();
+  if (isSingleArticle !== isListing) return isSingleArticle;
+
+  // No clear answer, so check the content. The og:type tag isn't enough, some sites use "article" for section pages too
+  const title = Array.from(document.querySelectorAll('h1')).find(h1 => h1.textContent.trim() && isShown(h1));
+  if (!title || title.closest('a') || title.querySelector('a') || countWords(title.textContent) < 3) return false;
+
+  const isDatedArticle = document.querySelector('meta[property="og:type"]')?.content === 'article'
+    && !!document.querySelector('meta[property="article:published_time"]');
+  return isDatedArticle || hasParagraphsInARow(title);
 }
 
 // Extract article headline from article page
 function extractArticleHeadline() {
+  // Any visible h1 counts, even a very short one
   const selectors = [
     'h1[itemprop="headline"]',
     'h1.article-title',
@@ -214,79 +242,471 @@ function extractArticleHeadline() {
   
   for (const selector of selectors) {
     const element = document.querySelector(selector);
-    if (element && element.textContent.trim()) {
-      return {
-        element: element,
-        text: element.textContent.trim()
-      };
-    }
+    const headline = element && findHeadline(element, 1);
+    if (headline) return headline;
   }
   
   return null;
 }
 
-// Extract article content from article page
-function extractArticleContent() {
-  const MAX_CONTENT_LENGTH = 4000;
-  
-  const articleSelectors = [
-    '.article-body',
-    '.ArticleBodyComponent',
-    '.art_body',
-    '.public-DraftEditor-content',
-    '[data-testid="article-body"]',
-    '.caas-body',
-    'article .content',
-    'article',
-    '[role="article"]',
-    '.article-content',
-    '.post-content',
-    '.entry-content',
-    '.story-body',
-    'main',
-  ];
-  
-  let articleContainer = null;
-  for (const selector of articleSelectors) {
-    articleContainer = document.querySelector(selector);
-    if (articleContainer) break;
+// ============= FINDING HEADLINES =============
+
+const NOT_HEADLINE_TEXT = 'button, [role="button"], time, script, style, noscript, svg, figcaption, [class*="vjs-"]';
+const NOT_HEADLINE_AREA = 'nav, footer, [role="navigation"], [role="menu"], [role="menubar"], [role="dialog"], [role="contentinfo"]';
+const NOT_ARTICLE_PATH = /\/(log-?in|log-?out|sign-?in|sign-?up|connexion|register|subscribe|subscriptions?|account|privacy[^/]*|terms[^/]*|preferences|authors?|writers?|tags?)(\/|\.|$)/i;
+const SUPPORTED_HOSTS = chrome.runtime.getManifest().content_scripts[0].matches
+  .map(pattern => pattern.replace(/^https:\/\/(\*\.)?/, '').replace(/\/.*$/, ''));
+
+function countWords(text) {
+  return text.split(/\s+/).filter(Boolean).length;
+}
+
+function isArticleLink(link) {
+  let url;
+  try {
+    url = new URL(link.href);
+  } catch (error) {
+    return false;
   }
-  
-  if (!articleContainer) {
-    articleContainer = document.body;
+  if (!/^https?:$/.test(url.protocol)) return false;
+
+  const isHomepage = url.pathname === '/' && !url.search;
+  const isCurrentPage = url.origin === location.origin && url.pathname === location.pathname && url.search === location.search;
+  if (isHomepage || isCurrentPage || NOT_ARTICLE_PATH.test(url.pathname)) return false;
+
+  // Other sites are mostly ads, and their articles can't be loaded anyway
+  if (!SUPPORTED_HOSTS.some(host => url.hostname === host || url.hostname.endsWith('.' + host))) return false;
+
+  return !link.closest(NOT_HEADLINE_AREA);
+}
+
+function isShown(element) {
+  return element.checkVisibility
+    ? element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    : element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden';
+}
+
+function isInViewport(textNode) {
+  const range = document.createRange();
+  range.selectNodeContents(textNode);
+  const rect = range.getBoundingClientRect();
+  return rect.width > 2 && rect.height > 2
+    && rect.bottom > 0 && rect.top < window.innerHeight
+    && rect.right > 0 && rect.left < window.innerWidth;
+}
+
+// A link often holds a label, a time, a headline, a subtitle and an author. Splits its text into those parts
+// by position and style, and returns the part that looks like the headline, or null if there isn't one.
+function findHeadline(root, minWords = 4) {
+  const parts = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const parent = node.parentElement;
+    if (!node.data.trim()) continue;
+    const excluded = parent.closest(NOT_HEADLINE_TEXT);
+    if (excluded && excluded !== root && root.contains(excluded)) continue;
+    if (!isShown(parent)) continue;
+
+    let container = parent;
+    while (container !== root && ['inline', 'contents'].includes(getComputedStyle(container).display)) {
+      container = container.parentElement;
+    }
+
+    const style = getComputedStyle(parent);
+    let part = parts.find(p => p.container === container && p.fontSize === parseFloat(style.fontSize) && p.color === style.color);
+    if (!part) {
+      const heading = parent.closest('h1, h2, h3, h4, h5, h6');
+      const fontSize = parseFloat(style.fontSize);
+      part = {
+        root,
+        container,
+        fontSize,
+        color: style.color,
+        score: fontSize + (heading ? 2 : 0) + (parseInt(style.fontWeight, 10) >= 600 ? 1 : 0),
+        nodes: [],
+        text: ''
+      };
+      parts.push(part);
+    }
+    part.nodes.push(node);
+    part.text += (node.previousSibling?.nodeName === 'BR' ? ' ' : '') + node.data;
   }
-  
-  const unwantedSelectors = [
-    'script', 'style', 'nav', 'header', 'footer', 
-    'aside', '.sidebar', '.advertisement', '.ad', 
-    '.comments', '.related-articles',
-    '[class*="taboola"]', '[id*="taboola"]',
-    '[class*="outbrain"]', '[id*="outbrain"]',
-    '.social-share', '.share-bar',
-    '.newsletter', '.subscription',
-  ];
-  
-  const clone = articleContainer.cloneNode(true);
-  unwantedSelectors.forEach(selector => {
-    clone.querySelectorAll(selector).forEach(el => el.remove());
+
+  parts.forEach(part => { part.text = part.text.replace(/\s+/g, ' ').trim(); });
+  const topScore = Math.max(...parts.map(part => part.score));
+  // Parts that are clearly less prominent than the top one are subtitles or authors, not the headline
+  return parts
+    .filter(part => part.score >= topScore - 1.5 && countWords(part.text) >= minWords)
+    .sort((a, b) => b.score - a.score || b.text.length - a.text.length)[0] || null;
+}
+
+// Headlines currently on screen, most prominent first. The same headline may appear in several links.
+function findVisibleHeadlines(isArticle) {
+  const byText = new Map();
+  document.querySelectorAll('a[href]').forEach(link => {
+    // An empty link inside a heading makes the whole heading clickable
+    const root = link.textContent.trim() ? link : link.closest('h1, h2, h3, h4, h5, h6');
+    if (!root || root.textContent.includes('~') || countWords(root.textContent) < 4) return;
+    if (!isArticleLink(link)) return;
+    if (isArticle && isInsideArticleParagraph(link)) return;
+
+    const headline = findHeadline(root);
+    if (!headline || !headline.nodes.some(isInViewport)) return;
+
+    const existing = byText.get(headline.text);
+    if (existing) {
+      if (!existing.headlines.some(({ nodes }) => nodes[0] === headline.nodes[0])) existing.headlines.push(headline);
+    } else {
+      byText.set(headline.text, { root: headline.root, headlines: [headline], sourceHeadline: headline.text, articleUrl: link.href });
+    }
   });
-  
-  const paragraphs = Array.from(clone.querySelectorAll('p'));
-  let content = paragraphs.map(p => p.textContent.trim()).filter(t => t.length > 0).join(' ');
-  
-  if (!content || content.length < 100) {
-    const textElements = Array.from(clone.querySelectorAll('div, span'));
-    content = textElements
-      .map(el => el.textContent.trim())
-      .filter(t => t.length > 50)
-      .join(' ');
+  return [...byText.values()].sort((a, b) => b.headlines[0].fontSize - a.headlines[0].fontSize);
+}
+
+// ============= SOCIAL MEDIA POSTS =============
+
+// X is replacing its site with a new version, and users may get either of them
+const SOCIAL_SITES = {
+  'x.com': {
+    post: 'article',
+    text: '[data-testid="tweetText"], [dir="auto"][lang]:not(button)',
+    link: 'a[href^="http"]',
+    privatePages: /^\/(messages|i\/chat)/
+  },
+  'facebook.com': {
+    post: '[aria-posinset], [role="article"]',
+    text: '[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]',
+    link: 'a[href*="l.facebook.com/l.php"]',
+    privatePages: /^\/messages/
   }
-  
-  if (content.length > MAX_CONTENT_LENGTH) {
-    content = content.substring(0, MAX_CONTENT_LENGTH);
+};
+const SOCIAL_SITE = SOCIAL_SITES[location.hostname.replace(/^(www|web|m)\./, '')] || null;
+const IS_SOCIAL_PAGE = !!SOCIAL_SITE || /(^|\.)(x|facebook)\.com$/.test(location.hostname);
+// Posts mostly show a short link like bbc.in, and the extension may only open the ones in its manifest
+const READABLE_HOSTS = [...SUPPORTED_HOSTS, ...(chrome.runtime.getManifest().host_permissions || [])
+  .map(pattern => pattern.replace(/^https:\/\/(\*\.)?/, '').replace(/\/.*$/, ''))
+  .filter(host => host !== 't.co')];
+const socialResults = new Map(); // These sites remove posts while scrolling, so results are kept to show them again
+
+function cleanText(element) {
+  return (element?.innerText || '').replace(/\s+/g, ' ').trim();
+}
+
+function isBefore(a, b) {
+  return !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+}
+
+// Facebook wraps outgoing links in its own redirect
+function getLinkTarget(link) {
+  const url = new URL(link.href);
+  return url.pathname === '/l.php' ? url.searchParams.get('u') || link.href : link.href;
+}
+
+// The visible site name is checked too, because X hides the real address behind its own short link
+function findArticleUrl(links) {
+  const targets = [...new Set(links.map(getLinkTarget))];
+  return targets.find(target => {
+    const shown = links.filter(link => getLinkTarget(link) === target)
+      .map(link => `${link.getAttribute('aria-label') || ''} ${link.innerText}`)
+      .concat(new URL(target).hostname).join(' ').toLowerCase();
+    const domains = shown.match(/[a-z0-9-]+(\.[a-z0-9-]+)+/g) || [];
+    return domains.some(domain => READABLE_HOSTS.some(host => domain === host || domain.endsWith('.' + host)));
+  }) || null;
+}
+
+// The button that opens the rest of a long post, or null if the whole post is already shown
+function findMoreButton(post, textElement) {
+  const oldXButton = post.querySelector('button[data-testid="tweet-text-show-more-link"]');
+  if (oldXButton) return oldXButton;
+  const button = Array.from(textElement.querySelectorAll('button, [role="button"]')).pop();
+  const text = cleanText(textElement);
+  const label = cleanText(button);
+  if (!label || !text.endsWith(label)) return null;
+  // On Facebook the same place later has a "See less" button
+  return button.tagName === 'BUTTON' || /(…|\.\.\.)$/.test(text.slice(0, -label.length).trim()) ? button : null;
+}
+
+function readPostText(textElement) {
+  const text = cleanText(textElement);
+  const label = cleanText(Array.from(textElement.querySelectorAll('button, [role="button"]')).pop());
+  return label && text.endsWith(label) ? text.slice(0, -label.length).trim() : text;
+}
+
+// Facebook doesn't mark the text of every kind of post, for example short text on a colored background
+function findUnmarkedText(post) {
+  const author = post.querySelector('[data-ad-rendering-role="profile_name"]');
+  if (!author) return null;
+  return Array.from(post.querySelectorAll('[dir="auto"]')).filter(element => (
+    isBefore(author, element) && !author.contains(element)
+    && !element.querySelector('[dir="auto"]')
+    && !element.closest('a, button, [role="button"], [role="toolbar"], h2, h3, h4, form, [data-ad-rendering-role="title"], [data-ad-rendering-role="meta"]')
+    && element.closest(SOCIAL_SITE.post) === post
+    && isShown(element) && parseFloat(getComputedStyle(element).fontSize) >= 15
+    && /\p{L}{2}/u.test(element.innerText)
+  ))[0] || null;
+}
+
+function findPostElements() {
+  const { post, text } = SOCIAL_SITE;
+  // A post that is opened in a dialog covers the feed behind it
+  const dialog = Array.from(document.querySelectorAll('[role="dialog"]')).find(d => d.querySelector(text) && isShown(d));
+  const scope = dialog || document;
+  // Quoted posts and comments are inside the post they belong to
+  const posts = Array.from(scope.querySelectorAll(post)).filter(element => !element.parentElement.closest(post));
+
+  // A post on a page of its own has no element that marks it, so take the largest one that holds only its text
+  const texts = Array.from(scope.querySelectorAll(text)).filter(element => !element.closest(post));
+  if (location.hostname.endsWith('facebook.com')) {
+    texts.filter(element => !texts.some(other => other !== element && other.contains(element))).forEach(element => {
+      let root = element.parentElement;
+      while (root.parentElement && !root.parentElement.matches('[role="dialog"], [role="main"], body')
+        && !texts.some(other => !root.contains(other) && root.parentElement.contains(other))) root = root.parentElement;
+      posts.push(root);
+    });
   }
-  
-  return content;
+  return posts;
+}
+
+// Every post on screen and right below it, from top to bottom
+function findSocialPosts() {
+  if (!SOCIAL_SITE || SOCIAL_SITE.privatePages.test(location.pathname)) return [];
+  const { post: postSelector, text, link } = SOCIAL_SITE;
+  const items = [];
+
+  findPostElements().forEach(post => {
+    const rect = post.getBoundingClientRect();
+    if (rect.height < 2 || rect.bottom <= 0 || rect.top >= window.innerHeight * 2) return;
+    if (post.querySelector('.just-news-post-box')) return;
+
+    const isMarked = post.matches(postSelector);
+    const isOwn = element => !isMarked || element.closest(postSelector) === post;
+    const texts = Array.from(post.querySelectorAll(text)).filter((element, i, all) => !all.some(other => other !== element && other.contains(element)));
+    const isQuote = element => !isOwn(element) || !!element.closest('[role="link"]');
+    const textElement = texts.find(element => !isQuote(element)) || (isMarked && !texts.length ? findUnmarkedText(post) : null);
+    const links = Array.from(post.querySelectorAll(link)).filter(l => (
+      isOwn(l) && isShown(l) && !/(^|\.)(x|twitter)\.com$/.test(new URL(l.href).hostname)
+      && (isMarked || !textElement || textElement.contains(l) || isBefore(textElement, l))
+    ));
+
+    // Without words of its own, the box goes above the whole quoted post and not inside it
+    const quotes = Array.from(post.querySelectorAll(`${postSelector}, [role="link"]`)).filter(element => element.contains(texts[0]));
+    const boxTarget = textElement || quotes[0] || texts[0] || links[0];
+    const postText = textElement ? readPostText(textElement) : '';
+    const sourceHeadline = [postText, readPreview(links, textElement), ...texts.filter(t => t !== textElement).map(cleanText)]
+      .find(t => /\p{L}{2}/u.test(t.replace(/https?:\/\/\S+/g, '')));
+    if (!boxTarget || !sourceHeadline) return; // Only a photo or a video
+
+    const permalink = Array.from(post.querySelectorAll('a[href*="/status/"]')).find(isOwn)?.href.match(/^.*?\/status\/\d+/)?.[0];
+    items.push({
+      root: post,
+      headlines: [],
+      boxTarget,
+      isPost: true,
+      sourceHeadline: sourceHeadline.slice(0, 200),
+      articleUrl: permalink || location.origin,
+      top: rect.top,
+      loadContent: () => readPost({ post, textElement, texts, links, link })
+    });
+  });
+  // Posts that are already on screen come before the ones below it
+  return items.sort((a, b) => a.top - b.top);
+}
+
+// What the post shows about its link: the article's own headline, and sometimes a description
+function readPreview(links, textElement) {
+  const lines = links.filter(link => !textElement?.contains(link)).flatMap(link => [
+    ...link.innerText.split('\n'),
+    link.getAttribute('aria-label') || ''
+  ]).map(line => line.replace(/\s+/g, ' ').trim());
+  return [...new Set(lines)].filter(line => countWords(line) >= 3).join('. ').slice(0, 600);
+}
+
+// Everything there is to know about a post: its full text, the post it quotes and the article it links to
+async function readPost({ post, textElement, texts, links, link }) {
+  const moreButton = textElement && findMoreButton(post, textElement);
+  if (moreButton) {
+    const shownLength = readPostText(textElement).length;
+    moreButton.click();
+    for (let i = 0; i < 15 && moreButton.isConnected && readPostText(textElement).length <= shownLength + 5; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  const text = textElement ? readPostText(textElement) : '';
+  const preview = readPreview(links, textElement);
+  const parts = [text && `The post: ${text}`, preview && `Preview of the article it links to: ${preview}`];
+  texts.filter(t => t !== textElement).forEach(quote => parts.push(`Another post that it quotes: ${readPostText(quote).slice(0, 1500)}`));
+
+  // Opening the rest of a post often reveals the link to the article
+  const allLinks = [...links, ...(textElement ? Array.from(textElement.querySelectorAll(link)) : [])];
+  const articleUrl = findArticleUrl(allLinks);
+  const article = articleUrl ? dropUnrelatedText(await fetchContent(articleUrl), `${text} ${preview}`) : null;
+  if (article?.text) {
+    parts.push(`The article it links to${article.isFull ? '' : ' (only its beginning)'}: ${article.text}`);
+  } else if (allLinks.length > 0) {
+    parts.push('(The page it links to could not be read. Do not guess what it says.)');
+  }
+  return { text: parts.filter(Boolean).join('\n').slice(0, MAX_ARTICLE_LENGTH), isFull: true };
+}
+
+function getSocialKey({ articleUrl, sourceHeadline }) {
+  // On X the address is enough, and the text may change when the post is opened
+  return articleUrl.includes('/status/') ? articleUrl : sourceHeadline;
+}
+
+// People's own words are never changed, so what we have to say about a post goes in a box above it
+function showPostBox({ root, boxTarget }, headline, summary) {
+  if (!boxTarget.isConnected || root.querySelector('.just-news-post-box')) return;
+  const box = document.createElement('div');
+  box.className = 'just-news-post-box';
+  box.dir = 'auto';
+  box.style.cssText = `margin: 6px ${location.hostname.endsWith('facebook.com') ? '12px' : '0'} 10px; padding: 8px 12px; border-inline-start: 3px solid #4285F4; border-radius: 6px; background: rgba(66, 133, 244, 0.1); color: inherit; font-size: 15px; line-height: 1.4; white-space: normal; cursor: text;`;
+  const title = document.createElement('div');
+  title.style.fontWeight = '700';
+  title.textContent = headline;
+  box.appendChild(title);
+  if (summary && summary !== NO_SUMMARY && summary !== 'Summary unavailable') {
+    const text = document.createElement('div');
+    text.style.marginTop = '4px';
+    text.textContent = summary;
+    box.appendChild(text);
+  }
+  box.addEventListener('click', event => event.stopPropagation());
+  boxTarget.parentElement.insertBefore(box, boxTarget);
+}
+
+function showResult(item, newHeadline, summary, fromCache) {
+  item.headlines.forEach(headline => typeHeadline(headline, `~${newHeadline}`, fromCache));
+  if (!item.isPost) return;
+  showPostBox(item, `~${newHeadline}`, summary);
+  socialResults.set(getSocialKey(item), { newHeadline, summary });
+}
+
+// The site may redraw a post at any time, which removes its box
+function keepSocialResultsVisible() {
+  let timeout = null;
+  new MutationObserver(() => {
+    if (timeout || socialResults.size === 0) return;
+    timeout = setTimeout(() => {
+      timeout = null;
+      findSocialPosts().forEach(item => {
+        const result = socialResults.get(getSocialKey(item));
+        if (result && !headlinesInProgress.has(item.root)) showResult(item, result.newHeadline, result.summary, true);
+      });
+    }, 300);
+  }).observe(document.documentElement, { childList: true, subtree: true });
+}
+
+// ============= READING ARTICLES =============
+
+const ARTICLE_BODY_SELECTORS = [
+  '.article-body',
+  '.ArticleBodyComponent',
+  '#ArticleBodyComponent',
+  '.art_body',
+  '.public-DraftEditor-content',
+  '[data-testid="article-body"]',
+  '[itemprop="articleBody"]',
+  '.caas-body',
+  'article .content',
+  '.article-content',
+  '.post-content',
+  '.entry-content',
+  '.story-body',
+  'article',
+  '[role="article"]',
+  'main',
+];
+
+const NOT_ARTICLE_CONTENT = [
+  'script', 'style', 'noscript', 'nav', 'header', 'footer', 'aside', 'button',
+  '.nav', '.header', '.footer', '.sidebar', '.advertisement', '.ad', '.promo',
+  '.comments', '.related-articles',
+  '[class*="taboola"]', '[id*="taboola"]',
+  '[class*="outbrain"]', '[id*="outbrain"]',
+  '.social-share', '.share-bar',
+  '.newsletter', '.subscription',
+  '.just-news-summary-panel',
+].join(', ');
+
+function joinText(elements) {
+  const texts = [];
+  elements.forEach(element => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) texts.push(node.data);
+  });
+  return texts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+// Many sites publish the full text for search engines as JSON-LD. For paid articles that text isn't meant
+// for readers without a subscription, so it's ignored and only what the page itself shows is used.
+function readStructuredData(doc) {
+  let articleBody = '';
+  let isPaid = false;
+  const visit = (value) => {
+    if (!value || typeof value !== 'object') return;
+    if (/^false$/i.test(String(value.isAccessibleForFree))) isPaid = true;
+    if (typeof value.articleBody === 'string' && value.articleBody.length > articleBody.length) articleBody = value.articleBody;
+    Object.values(value).forEach(visit);
+  };
+  doc.querySelectorAll('script[type="application/ld+json"]').forEach(script => {
+    try {
+      visit(JSON.parse(script.textContent));
+    } catch (error) {
+      // Some sites publish invalid JSON
+      if (/"isAccessibleForFree"\s*:\s*"?false/i.test(script.textContent)) isPaid = true;
+    }
+  });
+  return {
+    isPaid,
+    structured: articleBody && !isPaid ? joinText([new DOMParser().parseFromString(articleBody, 'text/html').body]) : ''
+  };
+}
+
+function getArticleDescription(doc) {
+  const meta = doc.querySelector('meta[property="og:description"], meta[name="description"]');
+  return (meta?.content || '').replace(/\s+/g, ' ').trim();
+}
+
+// Returns the article text, or whatever little there is when the page has no readable article.
+// isFull is false if the text is missing or may be only a preview, a news flash or an unrelated message.
+function extractArticle(doc, maxLength) {
+  const { isPaid, structured } = readStructuredData(doc);
+  const body = extractArticleText(doc, structured, maxLength);
+  // The site's own description says what the page is mainly about, which isn't always clear from the text (live pages)
+  const description = getArticleDescription(doc);
+  const text = (body.includes(description) ? body : `${description} ${body}`).trim().slice(0, maxLength);
+  return { text, isFull: body.length >= (isPaid ? MIN_PAID_ARTICLE_LENGTH : MIN_ARTICLE_LENGTH) };
+}
+
+function extractArticleText(doc, structured, maxLength) {
+  // The current page may have switched to another article without updating its structured data, so check that last
+  const isLivePage = doc === document;
+  if (!isLivePage && structured.length >= MIN_ARTICLE_LENGTH) return structured.slice(0, maxLength);
+
+  const body = doc.body.cloneNode(true);
+  body.querySelectorAll(NOT_ARTICLE_CONTENT).forEach(element => element.remove());
+
+  let best = '';
+  for (const selector of ARTICLE_BODY_SELECTORS) {
+    const texts = Array.from(body.querySelectorAll(selector))
+      .filter(container => !container.parentElement.closest(selector))
+      .map(container => {
+        const paragraphs = joinText(container.querySelectorAll('p'));
+        return paragraphs.length >= MIN_ARTICLE_LENGTH ? paragraphs : joinText([container]);
+      });
+    // Live pages have a container for each post, while short ones are usually links to other articles
+    const text = texts.filter(t => t.length >= MIN_ARTICLE_LENGTH).join(' ');
+    if (text) return text.slice(0, maxLength);
+    best = [best, ...texts].reduce((a, b) => b.length > a.length ? b : a);
+  }
+
+  const paragraphs = joinText(body.querySelectorAll('p'));
+  if (paragraphs.length >= MIN_ARTICLE_LENGTH) return paragraphs.slice(0, maxLength);
+  if (structured.length >= MIN_ARTICLE_LENGTH) return structured.slice(0, maxLength);
+  return (paragraphs.length > best.length ? paragraphs : best).slice(0, maxLength);
 }
 
 // Helper function to check if a headline is inside article paragraph content
@@ -326,14 +746,23 @@ async function reserveDailySlots(count) {
   if (!slots || slots.error) {
     throw new Error('Error checking daily limit');
   }
+  const outstanding = outstandingSlots?.day === slots.day ? outstandingSlots.count : 0;
+  outstandingSlots = { day: slots.day, count: outstanding + slots.granted };
   return slots;
+}
+
+// A reserved slot produced a headline, so it can't be given back anymore
+function useDailySlot() {
+  if (outstandingSlots) outstandingSlots.count--;
 }
 
 // Give back slots that didn't end up producing a headline
 async function releaseDailySlots(slots, count) {
-  if (!slots?.day || count <= 0) return;
+  const refund = slots?.day && slots.day === outstandingSlots?.day ? Math.min(count, outstandingSlots.count) : 0;
+  if (refund <= 0) return;
+  outstandingSlots.count -= refund;
   try {
-    await chrome.runtime.sendMessage({ action: 'releaseDailySlots', day: slots.day, count });
+    await chrome.runtime.sendMessage({ action: 'releaseDailySlots', day: slots.day, count: refund });
   } catch (error) {}
 }
 
@@ -491,6 +920,10 @@ async function initializeContentScript() {
   
   // Add tooltip styles to the page
   addTooltipStyles();
+  if (SOCIAL_SITE) keepSocialResultsVisible();
+
+  // Leaving the page stops the run, so headlines that weren't shown yet shouldn't count
+  window.addEventListener('pagehide', () => releaseDailySlots(outstandingSlots, outstandingSlots?.count));
 
   // Listen for messages from the background script
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -541,7 +974,6 @@ function addTooltipStyles() {
     }
     .just-news-processed-headline {
       cursor: help;
-      position: relative;
     }
   `;
   document.head.appendChild(style);
@@ -551,7 +983,7 @@ function addTooltipStyles() {
 async function summarizeHeadlines({ automatic = false } = {}) {
   try {
     // Check if this is an article page
-    const isArticle = isArticlePage();
+    const isArticle = !IS_SOCIAL_PAGE && isArticlePage();
     
     // STEP 1: Always process linked headlines (homepage-style processing)
     try {
@@ -561,8 +993,9 @@ async function summarizeHeadlines({ automatic = false } = {}) {
     }
     
     // STEP 2: Additionally check if this is an article page and process the main headline
-    if (isArticle) {
-      await summarizeArticleHeadline();
+    if (isArticle && await summarizeArticleHeadline(automatic)) {
+      // The summary replaced the long article, so headlines from below it are on screen now
+      await summarizeHomepageHeadlines(isArticle, automatic);
     }
   } finally {
     // Only a click shows the loading badge
@@ -570,8 +1003,8 @@ async function summarizeHeadlines({ automatic = false } = {}) {
   }
 }
 
-// Handle article page headline replacement
-async function summarizeArticleHeadline() {
+// Handle article page headline replacement. Returns true if the summary panel was opened.
+async function summarizeArticleHeadline(automatic) {
   let apiKey = "";
   let apiProvider = "gemini";
   let model = "";
@@ -603,26 +1036,26 @@ async function summarizeArticleHeadline() {
   const articleUrl = window.location.href;
   const apiOptions = {"apiKey": apiKey, "apiProvider": apiProvider, "model": model, "customPrompt": customPrompt, "systemPrompt": systemPrompt, "preferedLang": preferedLang, "characterMode": characterMode};
   
-  const headlineData = extractArticleHeadline();
-  if (!headlineData) return;
-  if (headlineData.text.startsWith('~')) return; // Already processed
+  const headline = extractArticleHeadline();
+  if (!headline) return;
+  if (headline.text.startsWith('~')) return; // Already processed
   
-  const content = extractArticleContent();
-  if (!content || content.length < 100) return;
+  const sourceHeadline = headline.text;
+  const content = dropUnrelatedText(extractArticle(document, 4000), sourceHeadline);
   
-  const sourceHeadline = headlineData.text;
-  const headlineElement = headlineData.element;
-  
+  let panelOpened = false;
+
   // Check cache first
   const cached = await getCachedHeadline(articleUrl, sourceHeadline, apiOptions);
   if (cached) {
-    typeHeadline(headlineElement, `~${cached.newHeadline}`, true);
+    typeHeadline(headline, `~${cached.newHeadline}`, true);
     if (cached.summary) {
       articleSummaries.set(articleUrl, cached.summary);
-      showArticleSummaryPanel(cached.summary);
+      // The panel covers the article, so a summary of only a part of it isn't enough
+      if (content.isFull) panelOpened = showArticleSummaryPanel(cached.summary);
     }
     chrome.runtime.sendMessage({ action: 'headlineChanged' });
-    return;
+    return panelOpened;
   }
   
   // The linked headlines of this same run may have just hit the provider's rate limit
@@ -634,46 +1067,98 @@ async function summarizeArticleHeadline() {
     slots = await reserveDailySlots(1);
     if (slots.granted < 1) return;
     
-    const summary = await summarizeContnet(sourceHeadline, content, apiOptions);
-    const { headline: newHeadline, summary: articleSummary } = parseAIResponse(summary);
+    const { newHeadline, summary: articleSummary } = await summarizeContnet({ sourceHeadline, content }, apiOptions);
     
+    typeHeadline(headline, `~${newHeadline}`, false);
+    useDailySlot();
     await setCachedHeadline(articleUrl, sourceHeadline, newHeadline, articleSummary, apiOptions);
-    
-    typeHeadline(headlineElement, `~${newHeadline}`, false);
     
     if (articleSummary) {
       articleSummaries.set(articleUrl, articleSummary);
-      showArticleSummaryPanel(articleSummary);
+      if (content.isFull) panelOpened = showArticleSummaryPanel(articleSummary);
     }
     
     chrome.runtime.sendMessage({ action: 'headlineChanged' });
   } catch (error) {
-    // Silently skip errors for article headlines
     await releaseDailySlots(slots, 1);
+    if (!automatic) showReminderToast(describeError(error));
   }
+  return panelOpened;
 }
 
-// Show article summary prominently by replacing article body
+function describeError(error) {
+  if (isDailyQuotaError(error)) return `Your Google API key has reached its daily limit. Google resets it in about ${hoursUntilGeminiReset()} hours.`;
+  if (isRateLimitError(error)) return 'Rate limit. Try again in a few moments';
+  if (error.isOverloaded) return 'The AI service is very busy right now. Please try again in a minute.';
+  return error.message;
+}
+
+// Hides the article's own content below the title, and keeps the headlines of other articles beside and below it
+function findArticleContent(elements) {
+  const content = [];
+  const headlines = Array.from(document.querySelectorAll('a[href]')).filter(link => (
+    countWords(link.textContent) >= 4 && isArticleLink(link) && !isInsideArticleParagraph(link)
+  ));
+  // Text in several blocks in a row is the article. A single block is usually the teaser of another one.
+  const blocks = elements.flatMap(element => [element, ...element.querySelectorAll('p, div')]).filter(block => (
+    /^(P|DIV)$/.test(block.tagName)
+    && block.textContent.trim().length >= 50
+    && !block.querySelector('p, div, h1, h2, h3, h4, ul')
+    && !block.closest('a')
+  ));
+  // Some sites wrap each paragraph in an element of its own, so the row is then one level higher
+  const getOuterRow = ({ parentElement: wrapper }) => (
+    headlines.some(link => wrapper.contains(link)) ? null : wrapper.parentElement
+  );
+  const count = new Map();
+  blocks.forEach(block => [block.parentElement, getOuterRow(block)].forEach(row => {
+    if (row) count.set(row, (count.get(row) || 0) + 1);
+  }));
+  const paragraphs = blocks.filter(block => count.get(block.parentElement) >= 2 || count.get(getOuterRow(block)) >= 3);
+
+  const visit = (siblings) => {
+    const hasText = siblings.map(element => paragraphs.some(paragraph => element.contains(paragraph)));
+    siblings.forEach((element, i) => {
+      const hasHeadlines = headlines.some(link => element.contains(link));
+      if (hasHeadlines && hasText[i]) {
+        visit(Array.from(element.children));
+        return;
+      }
+      // Links to related articles between two paragraphs are a part of the article
+      const isInsideText = hasText.slice(0, i).includes(true) && hasText.slice(i + 1).includes(true);
+      if (!hasHeadlines || isInsideText) content.push(element);
+    });
+  };
+  visit(elements);
+  return content;
+}
+
+// Show article summary prominently by replacing article body. Returns true if it was shown.
 function showArticleSummaryPanel(summaryText) {
-  if (!summaryText || summaryText === 'Summary unavailable' || summaryText === 'Summary not available') return;
-  if (document.querySelector('.just-news-summary-panel')) return; // Already shown
+  if (!summaryText || summaryText === 'Summary unavailable' || summaryText === 'Summary not available') return false;
+  if (document.querySelector('.just-news-summary-panel')) return false; // Already shown
   
   // Step 1: Find the article headline (h1) on the page
-  const h1 = document.querySelector('article h1') ||
-             document.querySelector('[role="article"] h1') ||
-             document.querySelector('main h1') ||
-             document.querySelector('h1');
-  if (!h1) return;
+  // (an h1 without text is usually the site's logo)
+  const h1 = ['article h1', '[role="article"] h1', 'main h1', 'h1']
+    .flatMap(selector => Array.from(document.querySelectorAll(selector)))
+    .find(title => title.textContent.trim() && isShown(title));
+  if (!h1) return false;
   
   // Step 2: Walk up from h1 to find a wrapper that contains the article body content
-  let articleWrapper = h1.parentElement;
-  while (articleWrapper && articleWrapper !== document.body) {
-    const pCount = articleWrapper.querySelectorAll('p').length;
-    const hasBody = articleWrapper.querySelector('.article-body, .ArticleBodyComponent, .art_body, .public-DraftEditor-content');
-    if (pCount >= 2 || hasBody) break;
-    articleWrapper = articleWrapper.parentElement;
-  }
-  if (!articleWrapper || articleWrapper === document.body) return;
+  const findWrapper = (minParagraphs) => {
+    let wrapper = h1.parentElement;
+    while (wrapper && wrapper !== document.body) {
+      const pCount = wrapper.querySelectorAll('p').length;
+      const hasBody = wrapper.querySelector('.article-body, .ArticleBodyComponent, .art_body, .public-DraftEditor-content');
+      if (pCount >= minParagraphs || hasBody) return wrapper;
+      wrapper = wrapper.parentElement;
+    }
+    return null;
+  };
+  // Two paragraphs may be only the subtitle and the author, so look for more first
+  const articleWrapper = findWrapper(4) || findWrapper(2);
+  if (!articleWrapper) return false;
   
   // Create the panel
   const panel = document.createElement('div');
@@ -760,34 +1245,17 @@ function showArticleSummaryPanel(summaryText) {
   // Step 4: Insert panel right after h1 itself (before sub-title)
   h1.parentNode.insertBefore(panel, h1.nextSibling);
   
-  // Step 5: Hide all siblings after the panel (sub-title, images, etc.)
-  const hiddenElements = [];
-  let sibling = panel.nextElementSibling;
-  while (sibling) {
-    const tag = sibling.tagName.toLowerCase();
-    if (tag === 'footer' || tag === 'nav') break;
-    if (sibling.classList.contains('just-news-summary-panel')) {
+  // Step 5: Hide the article content after the panel, also when it's next to one of the title's parents
+  const following = [];
+  for (let element = panel; element && element !== articleWrapper; element = element.parentElement) {
+    let sibling = element.nextElementSibling;
+    while (sibling && !/^(footer|nav)$/i.test(sibling.tagName)) {
+      following.push(sibling);
       sibling = sibling.nextElementSibling;
-      continue;
     }
-    hiddenElements.push({ el: sibling, origDisplay: sibling.style.display });
-    sibling.style.setProperty('display', 'none', 'important');
-    sibling = sibling.nextElementSibling;
   }
-  
-  // Step 6: If h1's parent is not the articleWrapper, also hide following siblings up the tree
-  let ancestor = h1.parentElement;
-  while (ancestor && ancestor !== articleWrapper) {
-    let ancestorSibling = ancestor.nextElementSibling;
-    while (ancestorSibling) {
-      const tag = ancestorSibling.tagName.toLowerCase();
-      if (tag === 'footer' || tag === 'nav') break;
-      hiddenElements.push({ el: ancestorSibling, origDisplay: ancestorSibling.style.display });
-      ancestorSibling.style.setProperty('display', 'none', 'important');
-      ancestorSibling = ancestorSibling.nextElementSibling;
-    }
-    ancestor = ancestor.parentElement;
-  }
+  const hiddenElements = findArticleContent(following).map(el => ({ el, origDisplay: el.style.display }));
+  hiddenElements.forEach(({ el }) => el.style.setProperty('display', 'none', 'important'));
   
   let showingSummary = true;
   
@@ -816,6 +1284,7 @@ function showArticleSummaryPanel(summaryText) {
     contentArea.style.display = 'none';
     hiddenElements.forEach(item => item.el.style.display = item.origDisplay || '');
   };
+  return true;
 }
 
 // Original function renamed to handle homepage headlines
@@ -860,92 +1329,16 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
   const limit = 20; // Maximum headlines per click
   let firstHeadlineChanged = false;
 
-  let headlines = Array.from(document.querySelectorAll('a, a span, h1, h2, h3, h4, h5, h6, span[class*="title"], span[class*="title"], strong[data-type*="title"], span[class*="headline"], strong[data-type*="headline"], span[data-type*="title"], strong[class*="title"], span[data-type*="headline"], strong[class*="headline"], span[class*="Title"], strong[data-type*="Title"], span[class*="Headline"], strong[data-type*="Headline"], span[data-type*="Title"], strong[class*="Title"], span[data-type*="Headline"], strong[class*="Headline"]'));
-  
-  // Filter out headlines with images
-  headlines = headlines.filter(headline => !headline.querySelector('img'));
-
-  //filter out processed headlines
-  headlines = headlines.filter(headline => !headline.textContent.includes('~'));
-  
-  //filter out already processed elements (with our class)
-  headlines = headlines.filter(headline => !headline.classList.contains('just-news-processed-headline'));
-
-  //filter out duplicated headlines and nested elements
-  const uniqueHeadlines = new Set();
-  const processedElements = new Set();
-  headlines = headlines.filter(headline => {
-    if (processedElements.has(headline)) return false;
-    
-    let parent = headline.parentElement;
-    while (parent) {
-      if (processedElements.has(parent)) return false;
-      parent = parent.parentElement;
-    }
-    
-    const descendants = headline.querySelectorAll('*');
-    for (let descendant of descendants) {
-      if (processedElements.has(descendant)) return false;
-    }
-    
-    const text = headline.textContent.trim();
-    if (uniqueHeadlines.has(text)) {
-      return false;
-    }
-    
-    uniqueHeadlines.add(text);
-    processedElements.add(headline);
-    return true;
-  });
-
-  // Filter out headlines that are not visible in the viewport
-  headlines = headlines.filter(headline => {
-    const rect = headline.getBoundingClientRect();
-    const style = window.getComputedStyle(headline);
-    
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
-      return false;
-    }
-    
-    if (rect.width === 0 && rect.height === 0) {
-      return false;
-    }
-    
-    if (rect.bottom <= 0 || rect.top >= window.innerHeight) {
-      return false;
-    }
-    
-    return true;
-  });
-
-  // Filter out links inside article paragraphs (only when on article page)
-  if (isArticle) {
-    headlines = headlines.filter(headline => !isInsideArticleParagraph(headline));
-  }
-
-  // Filter out subject headlines
-  headlines = headlines.filter(headline => {
-    const words = headline.textContent.trim().split(/\s+/).filter(w => w.length > 0);
-    return words.length > 3;
-  });
-
-  // Sort headlines by font size in descending order
-  headlines.sort((a, b) => {
-    const fontSizeA = parseFloat(window.getComputedStyle(a).fontSize);
-    const fontSizeB = parseFloat(window.getComputedStyle(b).fontSize);
-    return fontSizeB - fontSizeA;
-  });
-
-  // Process only the top <limit> headlines
-  const candidates = headlines
+  const candidates = (IS_SOCIAL_PAGE ? findSocialPosts() : findVisibleHeadlines(isArticle))
     .slice(0, limit)
-    .filter(headline => !headlinesInProgress.has(headline))
-    .map(headline => ({
-      headline,
-      sourceHeadline: headline.textContent,
-      articleUrl: headline.href || headline.closest('a')?.href || headline.querySelector('a')?.href
-    }))
-    .filter(({ articleUrl }) => articleUrl);
+    .filter(({ root }) => !headlinesInProgress.has(root));
+
+  if (IS_SOCIAL_PAGE && !automatic && candidates.length === 0) {
+    showReminderToast(document.querySelector('.just-news-post-box')
+      ? 'These posts are already done. Scroll down and click again.'
+      : 'No posts with text on screen. Scroll to one and click again.');
+    return;
+  }
 
   // Notify background to clear badge after first headline changes
   const onHeadlineChanged = () => {
@@ -957,15 +1350,16 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
   let rateLimitHit = false;
   let dailyLimitHit = false;
   let results = [];
-  candidates.forEach(({ headline }) => headlinesInProgress.add(headline));
+  candidates.forEach(({ root }) => headlinesInProgress.add(root));
 
   try {
     // Cached headlines are free and instant, so show them all before any AI call
-    const cacheHits = await Promise.all(candidates.map(async ({ headline, sourceHeadline, articleUrl }) => {
+    const cacheHits = await Promise.all(candidates.map(async (item) => {
+      const { sourceHeadline, articleUrl } = item;
       const cached = await getCachedHeadline(articleUrl, sourceHeadline, apiOptions);
       if (!cached) return false;
 
-      typeHeadline(headline, `~${cached.newHeadline}`, true);
+      showResult(item, cached.newHeadline, cached.summary, true);
       if (ipb() && cached.summary) {
         articleSummaries.set(articleUrl, cached.summary);
       }
@@ -991,33 +1385,29 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
         await waitForRequestTurn(apiProvider);
         if (shouldStop()) return outcomes;
 
-        const current = batch.filter(({ headline }) => headline.isConnected);
+        const current = batch.filter(({ root, headlines }) => root.isConnected || headlines.some(headline => headline.root.isConnected));
         slots = await reserveDailySlots(current.length);
         unusedSlots = slots.granted;
         if (slots.granted < current.length) {
           dailyLimitHit = true;
         }
 
-        const loaded = await Promise.all(current.slice(0, slots.granted).map(async (item) => {
-          try {
-            return { ...item, content: await fetchContent(item.articleUrl) };
-          } catch (reason) {
-            outcomes.push({ status: 'rejected', reason });
-            return null;
-          }
-        }));
         // Keeps the most prominent headline first, so it's also the first one to be written
-        const articles = loaded.filter(Boolean);
+        const loaded = await Promise.all(current.slice(0, slots.granted).map(async (item) => (
+          {
+            ...item,
+            content: item.loadContent
+              ? await item.loadContent()
+              : dropUnrelatedText(await fetchContent(item.articleUrl), item.sourceHeadline)
+          }
+        )));
+        const articles = loaded.filter(({ content }) => content);
         if (articles.length === 0) return outcomes;
 
-        const shown = new Set();
         await summarizeArticles(articles, apiOptions, ({ article, newHeadline, summary }) => {
-          // Streamed results are repeated in the complete response
-          if (shown.has(article)) return;
-          shown.add(article);
-
-          typeHeadline(article.headline, `~${newHeadline}`, false);
+          showResult(article, newHeadline, summary, false);
           unusedSlots--;
+          useDailySlot();
           outcomes.push({ status: 'fulfilled', value: true });
           onHeadlineChanged();
 
@@ -1049,7 +1439,7 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
       ...batchResults.flatMap(result => result.status === 'fulfilled' ? result.value : [result])
     ];
   } finally {
-    candidates.forEach(({ headline }) => headlinesInProgress.delete(headline));
+    candidates.forEach(({ root }) => headlinesInProgress.delete(root));
   }
 
   const succes = results.filter(result => result.status === 'fulfilled' && result.value);
@@ -1093,10 +1483,19 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
     } else if (hasRateLimit) {
       rateLimitedUntil = Date.now() + (minRetryAfter ? minRetryAfter * 1000 : RATE_LIMIT_COOLDOWN_MS);
       scheduleAutoRetry(minRetryAfter);
+    } else if (errors.some(e => e.reason.isOverloaded)) {
+      scheduleAutoRetry(OVERLOAD_AUTO_RETRY_SECONDS);
     }
 
-    // Don't show error notifications on article pages or during auto-processing
-    if (automatic || isArticle) return;
+    if (automatic) return;
+
+    // A popup would hold back the article itself until it's closed
+    if (isArticle) {
+      showReminderToast(succes.length > 0
+        ? "Some headlines couldn't be replaced. Click the icon to try again."
+        : describeError(errors[0].reason));
+      return;
+    }
 
     if (dailyQuotaReached) {
       await createNotification(`Your Google API key has reached its daily limit.\n\nGoogle resets it in about ${hoursUntilGeminiReset()} hours.`);
@@ -1106,19 +1505,12 @@ async function summarizeHomepageHeadlines(isArticle = false, automatic = false) 
         : 'Rate limit. Try again in a few moments';
       await createNotification(summary);
     } else if (succes.length === 0) {
-      let errorTypes = new Set();
-      errors.forEach(e => {
-        let msg = e.reason.message || '';
-        if (msg.includes('Error extracting article content')) {
-          errorTypes.add('Error extracting article content');
-        } else if (msg.includes('Invalid API key')) {
-          errorTypes.add('Invalid API key');
-        } else {
-          errorTypes.add(msg.split(',')[0]);
-        }
-      });
-      let summary = Array.from(errorTypes).join(', ');
-      await createNotification(summary);
+      const messages = new Set(errors.map(({ reason }) => reason.isOverloaded
+        ? 'The AI service is very busy right now. Please try again in a minute.'
+        : reason.message));
+      await createNotification(Array.from(messages).join('\n'));
+    } else {
+      showReminderToast("Some headlines couldn't be replaced. Click the icon to try again.");
     }
   }
 }
@@ -1275,11 +1667,26 @@ function parseAIResponseNew(result){
   throw new Error('Could not extract headline from AI response');
 }
 
+const ARABIC_TO_HEBREW = {
+  'ا': 'א', 'ب': 'ב', 'ج': 'ג', 'د': 'ד', 'ه': 'ה', 'و': 'ו', 'ز': 'ז', 'ح': 'ח', 'ط': 'ט', 'ي': 'י', 'ك': 'כ',
+  'ل': 'ל', 'م': 'מ', 'ن': 'נ', 'س': 'ס', 'ع': 'ע', 'ف': 'פ', 'ص': 'צ', 'ق': 'ק', 'ر': 'ר', 'ش': 'ש', 'ت': 'ת'
+};
+
+// Gemini sometimes writes a few letters of a Hebrew word with the matching Arabic letters
+function fixMixedLetters(text) {
+  if (typeof text !== 'string') return text;
+  return text.replace(/[\u05D0-\u05EA\u0621-\u064A]+/g, word => (
+    /[\u05D0-\u05EA]/.test(word) ? word.replace(/[\u0621-\u064A]/g, letter => ARABIC_TO_HEBREW[letter] || letter) : word
+  ));
+}
+
 // Single choke point for quote/backslash cleanup, regardless of which parser above produced the result.
 // Models sometimes over-escape a quote (e.g. \\" instead of \"); this always resolves to a plain " with no leftover backslash.
+// Hebrew text gets the plain " that Hebrew sites use, instead of the special quotes we ask the model for.
 function normalizeQuotes(text) {
   if (typeof text !== 'string') return text;
-  return text.replace(/\\"/g, '"').replace(/\\/g, '');
+  const cleaned = text.replace(/\\"/g, '"').replace(/\\/g, '');
+  return /[\u05D0-\u05EA]/.test(cleaned) ? cleaned.replace(/[״“”„]/g, '"') : cleaned;
 }
 
 function parseAIResponse(result) {
@@ -1290,8 +1697,8 @@ function parseAIResponse(result) {
     parsed = parseAIResponseNew(result);
   }
   return {
-    headline: normalizeQuotes(parsed.headline),
-    summary: normalizeQuotes(parsed.summary)
+    headline: fixMixedLetters(normalizeQuotes(parsed.headline)),
+    summary: fixMixedLetters(normalizeQuotes(parsed.summary))
   };
 }
 
@@ -1339,67 +1746,89 @@ function extractSecondFieldValue(text, fieldName) {
 }
 
 
-function typeHeadline(element, text, fromCache = false) {
-  element.classList.add('just-news-processed-headline');
-  
-  let targetElement = element;
-  
-  const textSpan = element.querySelector('span');
-  if (textSpan && textSpan.textContent.trim()) {
-    targetElement = textSpan;
-  } else {
-    const link = element.querySelector('a');
-    if (link && link.textContent.trim()) {
-      const linkSpan = link.querySelector('span');
-      if (linkSpan && linkSpan.textContent.trim()) {
-        targetElement = linkSpan;
-      } else {
-        targetElement = link;
-      }
+// Changes only the headline's own text, so images, labels and styles around it stay as they are
+function setHeadlineText({ nodes }, text) {
+  const leadingSpace = nodes[0].data.match(/^\s*/)[0];
+  nodes[0].data = leadingSpace + text;
+  nodes.slice(1).forEach(node => { node.data = ''; });
+}
+
+// Widgets like "recommended articles" put their original text back, sometimes more than once
+function keepHeadline(root, original, text) {
+  let restoresLeft = 10;
+  const observer = new MutationObserver(() => {
+    if (!root.isConnected || root.textContent.includes('~')) return;
+    const restored = findHeadline(root, 1);
+    // The widget may cut the text at a different place than before
+    if (!restored || restored.text.slice(0, 20) !== original.slice(0, 20)) return;
+    setHeadlineText(restored, text);
+    if (--restoresLeft === 0) observer.disconnect();
+  });
+  observer.observe(root, { childList: true, characterData: true, subtree: true });
+  setTimeout(() => observer.disconnect(), 60 * 1000);
+}
+
+function typeHeadline(headline, text, fromCache = false) {
+  // Some sites redraw their headlines, which leaves us holding text that is no longer on the page
+  const findCurrent = (target) => {
+    if (target.nodes[0].isConnected) return target;
+    const redrawn = target.root.isConnected ? findHeadline(target.root, 1) : null;
+    return redrawn?.text === headline.text ? redrawn : null;
+  };
+
+  const target = findCurrent(headline);
+  if (!target) return;
+
+  const finish = (shown) => {
+    shown.container.classList.add('just-news-processed-headline');
+    if (ipb()) {
+      setupTooltip(shown.container);
     }
-  }
-  
+
+    keepHeadline(shown.root, headline.text, text);
+  };
+
   // If from cache, replace immediately without animation
   if (fromCache) {
-    targetElement.textContent = text;
-    if (ipb()) {
-      setupTooltip(element);
-    }
+    setHeadlineText(target, text);
+    finish(target);
     return;
   }
-  
-  let index = 0;
-  targetElement.textContent = '';
-  
-  if (targetElement._typingInterval) {
-    clearInterval(targetElement._typingInterval);
-  }
-  
-  targetElement._typingInterval = setInterval(() => {
-    if (!document.body.contains(targetElement)) {
-      clearInterval(targetElement._typingInterval);
-      targetElement._typingInterval = null;
+
+  // The first character is the ~ that marks this headline as processed
+  let index = 1;
+  setHeadlineText(target, text.slice(0, index));
+  target.container.classList.add('just-news-processed-headline');
+
+  const interval = setInterval(() => {
+    if (!target.nodes[0].isConnected) {
+      clearInterval(interval);
+      const redrawn = findCurrent(target);
+      if (redrawn) {
+        setHeadlineText(redrawn, text);
+        finish(redrawn);
+      }
       return;
     }
-    
-    if (index < text.length) {
-      targetElement.textContent += text[index];
-      index++;
-    } else {
-      clearInterval(targetElement._typingInterval);
-      targetElement._typingInterval = null;
-      if (ipb()) {
-        setupTooltip(element);
-      }
+
+    index++;
+    setHeadlineText(target, text.slice(0, index));
+    if (index >= text.length) {
+      clearInterval(interval);
+      finish(target);
     }
   }, 50);
 }
 
 // Setup tooltip functionality for a processed headline
 function setupTooltip(element) {
+  if (elementsWithTooltip.has(element)) return;
+  elementsWithTooltip.add(element);
+
   let tooltip = null;
   let tooltipTimeout = null;
-  const articleUrl = element.href || element.closest('a')?.href || element.querySelector('a')?.href || window.location.href;
+  const link = element.closest('a[href]') || element.querySelector('a[href]');
+  const articleUrl = link ? getLinkTarget(link) : window.location.href;
   
   if (!articleUrl) return;
   
@@ -1481,72 +1910,107 @@ function positionTooltip(element, tooltip) {
   tooltip.style.zIndex = '10000';
 }
 
-// Calls onResult for each article as soon as its result is ready. May report the same article more than once.
+// Calls onResult once for each article, as soon as its result is ready
 async function summarizeArticles(articles, options, onResult) {
-  const summarizeOne = async (article) => {
-    const { headline, summary } = parseAIResponse(await summarizeContnet(article.sourceHeadline, article.content, options));
-    onResult({ article, newHeadline: headline, summary });
+  const done = new Set();
+  const report = (result) => {
+    if (done.has(result.article)) return; // Streamed results are repeated in the complete response
+    done.add(result.article);
+    onResult(result);
   };
 
-  if (articles.length === 1) {
-    await summarizeOne(articles[0]);
-    return;
+  // The caller already waited for the first request's turn
+  let hasTurn = true;
+  const takeTurn = async () => {
+    if (!hasTurn) await waitForRequestTurn(options.apiProvider);
+    hasTurn = false;
+  };
+
+  let pending = articles;
+  for (let round = 0; pending.length > 1 && round < 3; round++) {
+    await takeTurn();
+    const { incomplete } = await summarizeBatch(pending, options, report);
+    pending = articles.filter(article => !done.has(article));
+    if (!incomplete) break;
+    if (pending.length > 0) await pause(OVERLOAD_RETRY_DELAYS_MS[0]);
   }
 
-  try {
-    await summarizeBatch(articles, options, onResult);
-    return;
-  } catch (error) {
-    if (!error.isEmptyResponse) throw error;
-  }
-
-  // Google returns nothing when it blocks the content, so one article could keep blocking its whole batch
-  for (const article of articles) {
+  // Google stops writing when it blocks the content, so one article could keep blocking its whole batch
+  let lastError = null;
+  for (const article of pending) {
     try {
-      await waitForRequestTurn(options.apiProvider);
-      await summarizeOne(article);
+      await takeTurn();
+      const result = await summarizeContnet(article, options);
+      report({ article, ...result });
     } catch (error) {
-      if (isRateLimitError(error)) break;
+      if (isRateLimitError(error) || error.isOverloaded) throw error;
+      lastError = error;
     }
   }
+  if (lastError) throw lastError;
+}
+
+// Adds random variation so that parallel requests don't all come back at the same moment
+function pause(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms * (0.75 + Math.random() * 0.5)));
+}
+
+function describeOriginal(headline, isPost) {
+  return isPost
+    ? '(none. This is a social media post: write the headline that the post should have had. If it links to an article, give the key fact or answer from the article, especially when the post only hints at it. Otherwise say what its author claims or tells, without presenting opinions as facts. "article_summary" is a summary of the post together with its article. For a post of one or two sentences without an article, make it one short sentence that does not repeat the headline)'
+    : headline;
+}
+
+// Models tend to go a few characters over the limit, so ask for slightly less than what fits
+function describeLength(headline, isPost) {
+  if (isPost) return 'up to 110 characters, and shorter for a very short post';
+  const max = Math.max(15, Math.floor(headline.length * 0.92));
+  return `between ${Math.floor(max * 0.7)} and ${max} characters, never longer`;
+}
+
+// A page without a readable article may still show unrelated text, like a news feed. That would only mislead
+// the AI, so text that isn't the full article is kept only if it shares a word with the headline.
+function dropUnrelatedText(content, headline) {
+  if (content.isFull) return content;
+  const text = content.text.toLowerCase();
+  const words = headline.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) || [];
+  const isRelated = words.some(word => {
+    const isLongHebrew = /^[\u05D0-\u05EA]{5,}$/.test(word);
+    // The same Hebrew word may appear with a different prefix, like ה or ב
+    return text.includes(isLongHebrew ? word.replace(/^[והבלמשכ]{1,2}/, '') : word);
+  });
+  return isRelated ? content : { text: '', isFull: false };
+}
+
+function describeArticle({ text, isFull }) {
+  if (isFull) return text;
+  return `${text || '(none)'}
+NOTE: The full article is not available. The text above may be only its beginning, a short news flash, or an unrelated ad, login or site message that you must ignore. Still write a new headline, but use only facts stated in the original headline or in relevant text above. Do not guess, explain or add anything else, and don't pretend to reveal what the original headline hides. If none of the text above is about the original headline, set "article_summary" to exactly "${NO_SUMMARY}".`;
 }
 
 async function summarizeBatch(articles, options, onResult) {
-  const articlesText = articles.map(({ sourceHeadline, content }, i) => `=== Article id ${i + 1} ===
-Original: ${sourceHeadline}
-Maximum "new_headline" length: ${sourceHeadline.length} characters - shorter is fine, longer is not allowed
-Article: ${content}`).join('\n\n');
+  const articlesText = articles.map(({ sourceHeadline, content, isPost }, i) => `=== Article id ${i + 1} ===
+Original: ${describeOriginal(sourceHeadline, isPost)}
+Length of "new_headline": ${describeLength(sourceHeadline, isPost)}
+Article: ${describeArticle(content)}`).join('\n\n');
 
   const prompt = `${getUserPrompt(options)}
 
 There are ${articles.length} separate articles below. Follow the instructions above for each article on its own, and never use facts from one article in the result of another.
 
 ${articlesText}
-
+${getAccuracyRules(options)}
 IMPORTANT: You must return your response in this exact JSON format, with exactly one item per article:
 [{"id": <the article id>, "new_headline": "<your rewritten headline>", "article_summary": "${getSummaryInstruction(options)}"}]
 
-If the headline or summary contains quotation marks (for example Hebrew abbreviations like שב"כ), escape them as \\" inside the JSON string values so the JSON stays valid.
+Never use the " character inside the text of "new_headline" or "article_summary", because it ends the JSON string early. In Hebrew abbreviations use ״ instead (for example שב״כ or מו״מ), and for quotations use “ and ”.
 
 Do not add any text before or after the JSON. Only return the JSON array.`;
 
-  const showResults = (text) => {
-    const results = parseBatchResponse(text, articles);
-    results.forEach(onResult);
-    return results.length;
-  };
-
-  const text = await callAI(prompt, options, { batchSize: articles.length, onPartialText: showResults });
-  if (showResults(text) === 0) {
-    // Also happens when Google blocks the content after it already started writing
-    throw emptyResponseError();
-  }
-}
-
-function emptyResponseError() {
-  const error = new Error('The AI returned an empty response');
-  error.isEmptyResponse = true;
-  return error;
+  const showResults = (text) => parseBatchResponse(text, articles).forEach(onResult);
+  const { text, incomplete } = await callAI(prompt, options, { batchSize: articles.length, onPartialText: showResults });
+  showResults(text);
+  return { incomplete };
 }
 
 function parseBatchResponse(text, articles) {
@@ -1571,7 +2035,7 @@ function parseBatchResponse(text, articles) {
     if (!article || results.has(article)) return;
     try {
       const { headline, summary } = parseAIResponse(JSON.stringify(item));
-      results.set(article, { article, newHeadline: headline, summary });
+      results.set(article, { article, newHeadline: headline, summary: article.content.text ? summary : NO_SUMMARY });
     } catch (error) {}
   });
   return [...results.values()];
@@ -1587,6 +2051,22 @@ function getUserPrompt({ customPrompt, preferedLang }) {
   return preferedLang != 'english'
     ? `${customPrompt}(if content in ${preferedLang} generate ${preferedLang} headline).`
     : customPrompt;
+}
+
+// The other modes are meant to be playful, so only the factual ones get these
+function getAccuracyRules({ characterMode }) {
+  if (characterMode !== 'robot' && characterMode !== 'clean') return '';
+  const rules = [
+    'It must be about the same event as its original headline, even if the article text also covers other events or places.',
+    'Something that has not happened yet must be described as planned or expected ("will", "is expected to"), never as already happening or done.'
+  ];
+  if (characterMode === 'robot') {
+    rules.push('Be specific: give the names, numbers and places that matter. If the original headline hides the key fact or answer, state it when the article gives it.');
+  }
+  return `
+Rules for every "new_headline":
+${rules.map(rule => `- ${rule}`).join('\n')}
+`;
 }
 
 // Callers must get a turn from waitForRequestTurn first.
@@ -1611,94 +2091,74 @@ async function callAI(prompt, { apiKey, apiProvider, model, systemPrompt }, { ba
   });
 
   let response;
+  let waitedForRateLimit = false;
+  let overloadRetries = 0;
   if (streamId) chrome.runtime.onMessage.addListener(onMessage);
   try {
-    response = await send();
-    if (response?.retryable) {
-      // The key is also used elsewhere (another device or app). Wait as long as Google asked and try once more
-      await waitForRequestTurn(apiProvider);
+    while (true) {
       response = await send();
+      if (response?.retryable && !waitedForRateLimit) {
+        // The key is also used elsewhere (another device or app). Wait as long as Google asked and try once more
+        waitedForRateLimit = true;
+      } else if (response?.overloaded && overloadRetries < OVERLOAD_RETRY_DELAYS_MS.length) {
+        await pause(OVERLOAD_RETRY_DELAYS_MS[overloadRetries]);
+        overloadRetries++;
+      } else {
+        break;
+      }
+      await waitForRequestTurn(apiProvider);
     }
   } finally {
     if (streamId) chrome.runtime.onMessage.removeListener(onMessage);
   }
 
   if (!response || response.error) {
-    throw new Error('Error fetching AI summary ' + response?.error);
+    const error = new Error(response?.error || 'No response from the AI service');
+    error.isOverloaded = !!response?.overloaded;
+    throw error;
   }
-  if (!response.summary) {
-    throw emptyResponseError();
-  }
-  return response.summary;
+  return { text: response.summary, incomplete: response.incomplete };
 }
 
-// Send a message to the background script to fetch a summary
+// Returns the article (see extractArticle), with empty text if it can't be loaded
 async function fetchContent(url) {
+  const parse = (html) => html
+    ? extractArticle(new DOMParser().parseFromString(html, 'text/html'), MAX_ARTICLE_LENGTH)
+    : { text: '', isFull: false };
+
   const response = await chrome.runtime.sendMessage({ action: 'fetchContent', url: url });
-  if (!response || response?.error || !response.html) {
-    throw new Error('Error fetching article content' + response?.error);
-  }
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(response.html, 'text/html');
-  
-  // Remove script and style tags
-  doc.querySelectorAll('script, style').forEach(tag => tag.remove());
+  let content = parse(response?.html);
 
-  // Remove common non-article sections
-  const nonArticleSelectors = [
-    'header', 'footer', 'nav', 'aside', '.sidebar', '.nav', '.footer', '.header', '.advertisement', '.ad', '.promo'
-  ];
-  nonArticleSelectors.forEach(selector => {
-    doc.querySelectorAll(selector).forEach(tag => tag.remove());
-  });
-
-  // Extract text content from <p> tags
-  const paragraphs = Array.from(doc.querySelectorAll('p'));
-  let content = paragraphs.map(p => p.textContent).join(' ').trim();
-  
-  if (!content || content.length === 0) {
-    const otherTags = Array.from(doc.querySelectorAll('span'));
-    const uniqueSentences = new Set();
-    otherTags.forEach(tag => {
-      const sentences = tag.textContent.split('.').map(sentence => sentence.trim()).filter(sentence => sentence.length > 0);
-      sentences.forEach(sentence => uniqueSentences.add(sentence));
-    });
-    content = Array.from(uniqueSentences).join('. ');
+  if (!content.isFull && new URL(url).origin === location.origin) {
+    // Some sites only give the article to a visitor's own browser session, which the page has and the background doesn't
+    try {
+      const pageResponse = await fetch(url, { signal: AbortSignal.timeout(ARTICLE_TIMEOUT_MS) });
+      const pageContent = parse(pageResponse.ok ? await pageResponse.text() : '');
+      if (pageContent.text.length > content.text.length) content = pageContent;
+    } catch (error) {}
   }
-
-  if (!content || content.length === 0) {
-    const otherTags = Array.from(doc.querySelectorAll('article'));
-    const uniqueSentences = new Set();
-    otherTags.forEach(tag => {
-      const sentences = tag.textContent.split('.').map(sentence => sentence.trim()).filter(sentence => sentence.length > 0);
-      sentences.forEach(sentence => uniqueSentences.add(sentence));
-    });
-    content = Array.from(uniqueSentences).join('. ');
-  }
-
-  if (!content || content.length === 0) {
-    throw new Error('Error extracting article content');
-  }
-  
-  return content.replace(/\s+/g, ' ').slice(0, MAX_ARTICLE_LENGTH);
+  return content;
 }
 
-async function summarizeContnet(sourceHeadline, content, options) {
+async function summarizeContnet({ sourceHeadline, content, isPost }, options) {
   const systemInstructions = `
 
-Original: ${sourceHeadline}
-Article: ${content}
+Original: ${describeOriginal(sourceHeadline, isPost)}
+Article: ${describeArticle(content)}
 
 IMPORTANT: You must return your response in this exact JSON format:
 {"new_headline": "<your rewritten headline>", "article_summary": "${getSummaryInstruction(options)}"}
 
-The original headline is ${sourceHeadline.length} characters long. "new_headline" must be no longer than ${sourceHeadline.length} characters - shorter is fine, longer is not allowed.
-
-If the headline or summary contains quotation marks (for example Hebrew abbreviations like שב"כ), escape them as \\" inside the JSON string values so the JSON stays valid.
+Length of "new_headline": ${describeLength(sourceHeadline, isPost)}.
+${getAccuracyRules(options)}
+Never use the " character inside the text of "new_headline" or "article_summary", because it ends the JSON string early. In Hebrew abbreviations use ״ instead (for example שב״כ or מו״מ), and for quotations use “ and ”.
 
 Do not add any text before or after the JSON. Only return the JSON object.`;
 
-  return callAI(getUserPrompt(options) + systemInstructions, options);
+  const { text } = await callAI(getUserPrompt(options) + systemInstructions, options);
+  if (!text) throw new Error('The AI returned an empty response');
+  const { headline, summary } = parseAIResponse(text);
+  return { newHeadline: headline, summary: content.text ? summary : NO_SUMMARY };
 }
 
 async function getApiKey() {
@@ -1722,6 +2182,7 @@ function createApiKeyPrompt(message, currentKey = '') {
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     backdrop-filter: blur(3px);
     direction: ltr;
+    color-scheme: light;
   `;
 
   const promptBox = document.createElement('div');
@@ -1835,6 +2296,8 @@ function createApiKeyPrompt(message, currentKey = '') {
     border: 2px solid #e0e0e0;
     border-radius: 8px;
     box-sizing: border-box;
+    background: white;
+    color: #333;
     font-size: 14px;
     transition: all 0.2s ease;
     outline: none;
@@ -2060,7 +2523,8 @@ async function checkAndShowReminderToast() {
 }
 
 // Show a small, non-intrusive toast reminder
-function showReminderToast() {
+function showReminderToast(message = 'Click the Just News icon to transform headlines') {
+  document.querySelector('.just-news-toast-host')?.remove();
   const host = document.createElement('div');
   host.className = 'just-news-toast-host';
   host.style.cssText = `
@@ -2095,7 +2559,7 @@ function showReminderToast() {
   icon.style.cssText = 'width: 18px; height: 18px; border-radius: 4px; flex-shrink: 0;';
   
   const text = document.createElement('span');
-  text.textContent = 'Click the Just News icon to transform headlines';
+  text.textContent = message;
   text.style.cssText = 'flex: 1; line-height: 1.35;';
   
   const closeBtn = document.createElement('button');
@@ -2157,6 +2621,7 @@ function createNotificationPrompt(message) {
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     backdrop-filter: blur(3px);
     direction: ltr;
+    color-scheme: light;
   `;
 
   const promptBox = document.createElement('div');
