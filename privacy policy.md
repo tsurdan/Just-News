@@ -46,6 +46,10 @@ No personal information is sent to the API. However, the request headers may inc
 
 If you use a provider's free tier (including Google Gemini's free tier), that provider's own terms may allow it to log and review your prompts and generated output to improve its products. Refer to your chosen provider's own privacy policy and terms of service for details, and avoid submitting sensitive or confidential content.
 
+The extension works with your own API key. Requests go directly from your browser to the provider you selected, under your own account and your agreement with that provider, and do not pass through any server of ours. You are responsible for checking that the provider's terms allow your use, including its age, country and usage limits. We are not affiliated with or endorsed by any of these providers.
+
+If you use Google Gemini, please read the [Gemini API Additional Terms of Service](https://ai.google.dev/gemini-api/terms) before creating a key. Among other things, they require you to be at least 18 years old, and say that apps offered to users in the European Economic Area, Switzerland or the United Kingdom may use only Google's paid services. If you are in one of these places, use a key from a project with active billing, or choose another provider in the extension's options page.
+
 ## Premium Features and Payment
 For premium subscribers, the extension removes daily usage limits and unlocks additional features. Payment processing is handled by external payment providers, and the extension does not store or process payment information directly.
 
